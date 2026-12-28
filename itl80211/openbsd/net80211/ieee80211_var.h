@@ -692,6 +692,13 @@ struct ieee80211com {
     uint32_t        ic_awdl_roc_rx_home;     /* on the station channel */
     uint32_t        ic_awdl_roc_rx_other;
     uint8_t         ic_awdl_roc_rx_last_chan;
+    /* Live STA home-channel MCC preemption & beacon phase tracking (host uptime us). */
+    uint64_t        ic_awdl_home_last_rx_us;
+    uint64_t        ic_awdl_home_beacon_us;
+    uint64_t        ic_awdl_target_last_act_us;
+    uint64_t        ic_awdl_last_tx_fail_us;
+    uint32_t        ic_awdl_home_beacon_intval_us;
+    uint32_t        ic_awdl_coex_preempt_holds;
     /*
      * Send a complete AWDL frame on chan during an active listen dwell.
      * EAGAIN means TX is unavailable. EINPROGRESS defers unicast data
@@ -774,6 +781,8 @@ struct ieee80211com {
     uint8_t         ic_awdl_peer_social_map; /* TLV 12 of the selected peer, zero if unknown */
     bool            ic_awdl_peer_needs_6; /* directed data, peer visits 6 but not 44 */
     void            (*ic_awdl_tx_reclaim)(struct ieee80211com *);
+    void            (*ic_awdl_tx_uc_result)(struct ieee80211com *, const uint8_t *peer,
+                        uint8_t chan, uint16_t frameLen, bool acked);
     int             (*ic_awdl_tx_ready)(struct ieee80211com *, uint8_t);
     int             (*ic_awdl_ba_tx_ready)(struct ieee80211com *, const uint8_t *, uint8_t);
     bool            (*ic_awdl_service_ba)(struct ieee80211com *);

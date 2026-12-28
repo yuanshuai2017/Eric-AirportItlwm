@@ -201,7 +201,9 @@ static void freeOwnRegistrationInfo(void *&ownNet, void *&ownEth)
 
 static bool awDataAllowed();
 static uint64_t hostUs();
-static const uint64_t kNdSeedIntervalUs = 30 * 1000000ULL;
+static bool awdlDataTransient(int error);
+static uint8_t sShortTxRetryFrame[320]; // work loop only
+static const uint64_t kNdSeedIntervalUs = 10 * 1000000ULL;
 
 #pragma mark - llw0 BSD interface
 
@@ -570,7 +572,8 @@ receiveData(mbuf_t m, ieee80211com *ic, const ieee80211_rxinfo *rxi)
         }
     }
     const uint16_t qos = hasQos ? ieee80211_get_qos(wh) : 0;
-    if (!IEEE80211_IS_MULTICAST(wh->i_addr1)) {
+    if (!IEEE80211_IS_MULTICAST(wh->i_addr1) &&
+        !(rxi && (rxi->rxi_flags & (IEEE80211_RXI_AMPDU_DONE | IEEE80211_RXI_SAME_SEQ)))) {
         AirportItlwmAWDLPlane::RxIdentity frame;
         memcpy(frame.source, wh->i_addr2, sizeof(frame.source));
         memcpy(&frame.seqControl, wh->i_seq, sizeof(frame.seqControl));
@@ -744,6 +747,8 @@ receiveData(mbuf_t m, ieee80211com *ic, const ieee80211_rxinfo *rxi)
     if (awdlIf)
         mbuf_pkthdr_setrcvif(m, awdlIf);
     fDataRx++;
+    if (rxi && rxi->rxi_subframe > 0)
+        fDataRxAmsdu++;
     fDataRxLastLen = (uint32_t)mbuf_pkthdr_len(m);
     fDataRxLastType = (uint16_t)((ethType[0] << 8) | ethType[1]);
     seedNeighbor(m);
@@ -1195,7 +1200,10 @@ hostRxUs(const ieee80211_rxinfo *rxi)
     // latency), let it creep up slowly for drift and reset on large jumps.
     uint32_t off = (uint32_t)now - rxi->rxi_tstamp;
     int32_t diff = (int32_t)(off - fTsfOffset);
-    if (!fTsfValid || diff < 0 || diff > 20000) {
+    // Allow up to 100 ms of burst workloop latency before treating a TSF delta as a real
+    // hardware TSF reset; 20 ms caused burst RX stalls to reset fTsfOffset and inject +25 ms
+    // errors into rxUs and peer.refUs.
+    if (!fTsfValid || diff < 0 || diff > 100000) {
         fTsfOffset = off;
         fTsfValid = true;
     } else {
@@ -1373,6 +1381,7 @@ teardownAW()
     }
     fTxPending = 0;
     memset(fPendingUnicastMI, 0, sizeof(fPendingUnicastMI));
+    memset(&fShortTxRetry, 0, sizeof(fShortTxRetry));
     fTxUnicastMIUs = fPeerPauseUs = 0;
     clearLowLatencyData();
     if (fTxTimer) {
@@ -1820,13 +1829,27 @@ resyncMasterClock(uint64_t nowUs)
             fTxTimer->cancelTimeout();
     };
     if (isSyncMaster()) {
+        const uint16_t prevPm = presenceMode();
+        const uint32_t prevSlotUs = slotUs();
         fMasterPresenceMode = 0;
         fMasterSlotUs = 0;
         fAwaitingMasterSync = false;
         const uint16_t pm = presenceMode();
         closeAW();
-        fRefUs = nowUs;
-        fRefSeq = (uint16_t)(((nowUs / 1000) & 0x3fff) / pm * pm + pm);
+        // Preserve the existing AW slot phase when transitioning from a peer clock to
+        // self-master so our ch 6 discovery slot stays aligned with the peer instead of
+        // jumping to a random mod-16 phase.
+        int64_t keptRefUs = 0;
+        uint16_t keptRefSeq = 0;
+        if (fRefUs && prevPm == pm && prevSlotUs == slotUs() &&
+            ItlAWDL::timelineNow(ItlAWDL::TimelineClock{ fRefUs, fRefSeq, prevPm, prevSlotUs },
+                nowUs, &keptRefUs, &keptRefSeq)) {
+            fRefUs = keptRefUs;
+            fRefSeq = keptRefSeq;
+        } else {
+            fRefUs = nowUs;
+            fRefSeq = (uint16_t)(((nowUs / 1000) & 0x3fff) / pm * pm + pm);
+        }
         fLastValid = false;
         resetWindow();
         postAWEvents();
@@ -2026,12 +2049,12 @@ publishListenState()
             setProperty("AWDLPeerSeq44At", at, 64);
         }
         const auto &calib = selected->calib;
-        char state[176];
+        char state[192];
         snprintf(state, sizeof(state),
-            "offset=%u calibrated=%d frames=%u away=%u/%u cal=%u refute=%u decal=%u jumps=%llu",
+            "offset=%u calibrated=%d frames=%u away=%u/%u cal=%u refute=%u decal=%u jumps=%llu rej=%u",
             calib.entryOffset(), calib.calibrated ? 1 : 0, calib.binFrames, calib.awayFrames,
             calib.checkedFrames, calib.calibrations, calib.refutations, calib.decalibrations,
-            (unsigned long long)fPeerPhaseJumps);
+            (unsigned long long)fPeerPhaseJumps, calib.anchorRejects);
         setProperty("AWDLPeerCalib", state);
     } else {
         removeProperty("AWDLPeerChanSeq");
@@ -2047,6 +2070,21 @@ publishListenState()
                 advertisedChannelAt((uint16_t)(i * step), now));
         setProperty("AWDLAdvertisedChanSeq", adv);
         setProperty("AWDLChanSeqGets", fChanSeqGets, 64);
+        ieee80211com *lic = fController ? fController->fHalService->get80211Controller() : nullptr;
+        if (lic) {
+            const auto *txfr = listenerTransfer(lic, now);
+            const auto *sel = preferredPeerSchedule(now);
+            const uint64_t rxAgeMs = (sel && sel->lastDataRxUs && now >= sel->lastDataRxUs) ?
+                (now - sel->lastDataRxUs) / 1000 : 999999;
+            const uint64_t txAgeMs = (sel && sel->lastDataTxUs && now >= sel->lastDataTxUs) ?
+                (now - sel->lastDataTxUs) / 1000 : 999999;
+            char ts[160];
+            snprintf(ts, sizeof(ts), "txfr=%d ch=%u rxch=%u peerRxCh=%u rxAgeMs=%llu txAgeMs=%llu count=%u",
+                txfr != nullptr ? 1 : 0, lic->ic_awdl_listener_chan, lic->ic_awdl_listener_rx_chan,
+                sel ? sel->lastDataRxChan : 0, (unsigned long long)rxAgeMs, (unsigned long long)txAgeMs,
+                fChanSeq[kChanSeqCount]);
+            setProperty("AWDLTransferState", ts);
+        }
     }
     {
         char mix[160];
@@ -2173,7 +2211,8 @@ startListen(unsigned chan, uint32_t dwellTU, unsigned home, bool aligned)
     if (!ic || !ic->ic_awdl_listen)
         return ENOTSUP;
     ic->ic_awdl_tx_pending = ((fDataPlane && fDataPlane->txCount() > 0) ||
-                              fLowLatencyDataQCount > 0 || fHighDutyChanSeq) ? 1 : 0;
+                              fLowLatencyDataQCount > 0 || fHighDutyChanSeq ||
+                              fAwdlTrafficMask != 0) ? 1 : 0;
     int err = ic->ic_awdl_listen(ic, (uint8_t)chan, (uint16_t)dwellTU);
     if (err) {
         fListenBusy++;
@@ -2219,11 +2258,64 @@ static const uint64_t kPeerDataHeardUs = 16 * 1024;
 static const uint64_t kDataMarginUs = 6 * 1024;
 static const uint64_t kPeerLeadUs = 2 * 1024;
 static const uint64_t kShortDataMarginUs = 3 * 1024;
+// Without hardware peer TX pause (BE200 FW92 lacks STA_DISABLE_TX_CMD), stop enqueuing
+// bulk frames early enough for the peer data ring to drain before the peer leaves our
+// channel, even across a 29-44 ms STA home-channel (MCC) beacon/data preemption,
+// preventing slot-boundary 0x83 spillover -> TLC Legacy 54 Mbps collapse / DELBA teardowns.
+// (AWDLFix35 proved lowering base tail drain to 16.4 ms causes 169 0x83 fails & Legacy fallback;
+// 38 TU kept AWDLFix34 at 5 fails / 193,809 frames = 99.9974% locked at HE80 MCS 11 2x2.)
+static const uint64_t kNoPauseBulkTailDrainUs = 14 * 1024;
+static const uint64_t kNoPauseCoexBulkTailDrainUs = 38 * 1024;
+static const uint64_t kNoPauseCoexShortTailDrainUs = 8 * 1024;
+static const uint64_t kCoexPreemptTailMaxUs = 46 * 1024;
 
-static uint64_t dataFrameMarginUs(const uint8_t *destination, size_t length, bool lowLatency)
+static uint64_t awdlBulkTailDrainUs(const ieee80211com *ic, uint8_t chan, bool bulk,
+    bool unicastShort = false, uint64_t nowUs = 0, bool *preemptBoostOut = nullptr)
 {
-    return !lowLatency && length < 600 && !IEEE80211_IS_MULTICAST(destination) ?
-        kShortDataMarginUs : kDataMarginUs;
+    if (preemptBoostOut)
+        *preemptBoostOut = false;
+    if ((!bulk && !unicastShort) || !ic || ic->ic_awdl_peer_pause)
+        return 0;
+    const bool sharedSta = ic->ic_state == IEEE80211_S_RUN && !ic->ic_awdl_sta_link_suspended &&
+        ic->ic_bss && ic->ic_bss->ni_chan && ic->ic_bss->ni_chan != IEEE80211_CHAN_ANYC &&
+        ieee80211_chan2ieee(const_cast<ieee80211com *>(ic), ic->ic_bss->ni_chan) != chan;
+    if (!bulk)
+        return sharedSta ? kNoPauseCoexShortTailDrainUs : 0;
+    if (!sharedSta)
+        return kNoPauseBulkTailDrainUs;
+    uint64_t tail = kNoPauseCoexBulkTailDrainUs;
+    if (nowUs) {
+        const uint64_t homeRxUs = __atomic_load_n(&ic->ic_awdl_home_last_rx_us, __ATOMIC_ACQUIRE);
+        const uint64_t targetActUs = __atomic_load_n(&ic->ic_awdl_target_last_act_us, __ATOMIC_ACQUIRE);
+        const uint64_t homeBcnUs = __atomic_load_n(&ic->ic_awdl_home_beacon_us, __ATOMIC_ACQUIRE);
+        const uint32_t bcnIntvalUs = __atomic_load_n(&ic->ic_awdl_home_beacon_intval_us, __ATOMIC_ACQUIRE);
+        // If BE200 is currently visiting the STA home channel, do not enqueue bulk frames
+        // into q13 when the remaining home visit could carry past the peer's channel exit.
+        if (homeRxUs > targetActUs && nowUs >= homeRxUs && nowUs - homeRxUs <= 36000ULL) {
+            const uint64_t remainAway = 42000ULL - (nowUs - homeRxUs);
+            const uint64_t need = MIN(remainAway + 4000ULL, kCoexPreemptTailMaxUs);
+            if (need > tail) {
+                tail = need;
+                if (preemptBoostOut)
+                    *preemptBoostOut = true;
+            }
+        } else if (homeBcnUs && nowUs >= homeBcnUs && nowUs - homeBcnUs <= 2000000ULL &&
+            bcnIntvalUs >= 50000U && bcnIntvalUs <= 500000U) {
+            // If a periodic STA home beacon is <= 8 ms away, stop bulk enqueues before
+            // the preemption begins if that ~38 ms visit would straddle the peer's exit.
+            const uint64_t into = (nowUs - homeBcnUs) % bcnIntvalUs;
+            const uint64_t toNextBcn = bcnIntvalUs - into;
+            if (toNextBcn <= 8000ULL) {
+                const uint64_t need = MIN(toNextBcn + 38000ULL, kCoexPreemptTailMaxUs);
+                if (need > tail) {
+                    tail = need;
+                    if (preemptBoostOut)
+                        *preemptBoostOut = true;
+                }
+            }
+        }
+    }
+    return tail;
 }
 
 static int64_t floorDiv(int64_t a, int64_t b)
@@ -2339,6 +2431,13 @@ notePeerChannel(const uint8_t *address, uint8_t channel)
     }
     peer.observedChannel = channel;
     peer.observedUs = hostUs();
+    if (fShortTxRetry.pending && fShortTxRetry.channel == channel &&
+        IEEE80211_ADDR_EQ(fShortTxRetry.peer, address) &&
+        fTxTimer && peer.observedUs >= fTxSlotUs && peer.observedUs < fTxEndUs) {
+        // Peer just proved it is awake on this channel: fire the deferred handshake retry now.
+        fShortTxRetry.dueUs = peer.observedUs;
+        scheduleTxTimer();
+    }
     if ((fDataPlane && fDataPlane->txCount()) || fLowLatencyDataQCount) {
         fDataTxHeard++;
         kickDataTx(peer.observedUs, address);
@@ -2402,11 +2501,17 @@ dataTxTime(const uint8_t *address, uint8_t chan, uint64_t now, uint64_t end, boo
             *reasonOut = ItlAWDL::SendGateReason::Away;
         return end;
     }
+    auto *ic = fController ? fController->fHalService->get80211Controller() : nullptr;
+    const bool isUnicastBulk = !group && !shortFrame && marginUs > kShortDataMarginUs;
+    const bool isUnicastShort = !group && !shortFrame && marginUs <= kShortDataMarginUs;
+    bool preemptBoost = false;
+    const uint64_t tailDrainUs = awdlBulkTailDrainUs(ic, chan, isUnicastBulk, isUnicastShort, now, &preemptBoost);
+    const uint64_t lookaheadUs = MAX(marginUs, tailDrainUs);
     const auto *peer = group ? nullptr : findPeerSchedule(address, now);
     if (!group) {
         const bool clocked = peer && peer->slotUs && peer->pm;
         const unsigned current = clocked ? peerChannelAt(*peer, now) : 0;
-        const unsigned next = clocked ? peerChannelAt(*peer, now + marginUs) : 0;
+        const unsigned next = clocked ? peerChannelAt(*peer, now + lookaheadUs) : 0;
         if (clocked && !current && peer->lastDataRxChan == chan &&
             peer->lastDataRxUs && peer->lastDataRxUs <= now) {
             // RTLAirLink shared_slot_open: a tail ACK from the preceding slot cannot
@@ -2415,16 +2520,20 @@ dataTxTime(const uint8_t *address, uint8_t chan, uint64_t now, uint64_t end, boo
             const uint64_t elapsed = delta - floorDiv(delta, peer->slotUs) * peer->slotUs;
             const uint64_t age = now - peer->lastDataRxUs;
             if (age <= kPeerHeardUs && elapsed >= age + kPeerHeardUs &&
-                (elapsed + marginUs < peer->slotUs || next == chan))
+                (elapsed + lookaheadUs < peer->slotUs || next == chan))
                 return now;
         }
+        // Once clocked, only allow a tight 4 ms (kPeerHeardUs) recently-heard fast path
+        // while current & lookahead (including tailDrainUs) remain on-channel, so a dozing
+        // peer's 16 ms history never blasts past AW #0 or tail drain.
         if (!clocked || (current == chan && next == chan)) {
+            const uint64_t dataHeardLimitUs = clocked ? kPeerHeardUs : kPeerDataHeardUs;
             for (const auto &record : fPeers) {
                 if (!IEEE80211_ADDR_EQ(&record.mac, address))
                     continue;
                 const uint8_t dataChan = record.lastDataRxChan ? record.lastDataRxChan : record.observedChannel;
                 if (dataChan == chan && record.lastDataRxUs && record.lastDataRxUs <= now &&
-                    now - record.lastDataRxUs <= kPeerDataHeardUs)
+                    now - record.lastDataRxUs <= dataHeardLimitUs)
                     return now;
                 if (record.observedChannel == chan && record.observedUs &&
                     record.observedUs <= now && now - record.observedUs <= kPeerHeardUs)
@@ -2493,7 +2602,9 @@ dataTxTime(const uint8_t *address, uint8_t chan, uint64_t now, uint64_t end, boo
     }
 
     const ItlAWDL::SendGateResult gate = ItlAWDL::evaluateSendGate(
-        toScheduleView(*peer), chan, now, end, marginUs, shortFrame);
+        toScheduleView(*peer), chan, now, end, marginUs, shortFrame, tailDrainUs);
+    if (preemptBoost && gate.nextOpenUs != now && ic)
+        __atomic_add_fetch(&ic->ic_awdl_coex_preempt_holds, 1, __ATOMIC_RELAXED);
     if (reasonOut)
         *reasonOut = gate.reason;
     return gate.nextOpenUs;
@@ -2649,36 +2760,69 @@ trackPeer(const uint8_t *af, size_t len, const uint8_t *src, uint64_t rxUs, unsi
                 syncInto = (uint64_t)slot - (uint64_t)down * 1024;
                 syncSlot = slot;
                 haveSyncTiming = true;
-                if (known && index == fListenPeer && old.slotUs == slot && old.hasChannels && old.pm) {
-                    const int64_t d = boundary - old.refUs;
-                    const int64_t k = floorDiv(d, (int64_t)slot);
-                    fPeerLastErrUs = d - floorDiv(d + slot / 2, slot) * slot;
-                    /*
-                     * AWDLPeerErrUs is the gap between two anchors taken one extended AW apart,
-                     * and it read 20645 us on 2026-12-11 - but the peer's sync frames do not
-                     * arrive one extended AW apart, so that number cannot tell a moved phase from
-                     * a different frame spacing. Check the anchor the way the wire format allows
-                     * instead: the extended AW it names has to be the one the AW counter names,
-                     * give or take kPeerPhaseJumpUs. Otherwise the phase really moved and any
-                     * calibration of it describes the old one.
-                     */
-                    const uint32_t predicted = (uint32_t)(old.refSeq / old.pm + k);
-                    const uint32_t expected = (uint32_t)(nextSeq / ItlAWDL::kPeerAwPerEaw + 1);
-                    const uint64_t into = (uint64_t)(d - k * (int64_t)slot);
-                    const bool nearBoundary = ((predicted - expected) & 0x3fffU) == 0 &&
-                        into <= ItlAWDL::kPeerPhaseJumpUs;
-                    const bool justBefore = ((predicted + 1 - expected) & 0x3fffU) == 0 &&
-                        slot - into <= ItlAWDL::kPeerPhaseJumpUs;
-                    if (!nearBoundary && !justBefore) {
-                        peer.calib.invalidate();
-                        fPeerPhaseJumps++;
-                    }
-                }
-                peer.refUs = boundary;
-                peer.refSeq = (uint16_t)(nextSeq / ItlAWDL::kPeerAwPerEaw * ItlAWDL::kPeerAwPerEaw +
+                const uint16_t newRefSeq = (uint16_t)(nextSeq / ItlAWDL::kPeerAwPerEaw * ItlAWDL::kPeerAwPerEaw +
                     ItlAWDL::kPeerAwPerEaw);
-                peer.pm = ItlAWDL::kPeerAwPerEaw;
-                peer.slotUs = slot;
+                int64_t acceptedBoundary = boundary;
+                bool acceptAnchor = true;
+                if (known && peerScheduleFresh(old, now) && old.slotUs == slot && old.pm) {
+                    // Index directly by the peer's EAW sequence delta instead of rounding to
+                    // nearest slot: iPhone Broadcom AFs delayed +33..45 ms during coex would
+                    // otherwise wrap past slot/2 into a bogus SEQ_MISMATCH, shifting peer.refUs
+                    // late and falsely invalidating calibration.
+                    const uint32_t expEaw = (uint32_t)(newRefSeq / ItlAWDL::kPeerAwPerEaw);
+                    const uint32_t oldEaw = (uint32_t)(old.refSeq / old.pm);
+                    int32_t deltaEaw = (int32_t)((expEaw - oldEaw) & 0x3fffU);
+                    if (deltaEaw >= 0x2000)
+                        deltaEaw -= 0x4000;
+                    const int64_t expectedBoundary = old.refUs + (int64_t)deltaEaw * (int64_t)slot;
+                    const int64_t err = boundary - expectedBoundary;
+                    constexpr int64_t kPeerOutlierUs = 5000;
+                    constexpr int64_t kPeerDelayedAfMaxUs = 50000;
+                    constexpr int64_t kMaxAnchorJitterUs = 12 * 1024;
+                    if (err > kPeerOutlierUs || err < -kPeerOutlierUs) {
+                        const int8_t sign = err > 0 ? 1 : -1;
+                        if (peer.calib.anchorOutlierSign != sign) {
+                            peer.calib.anchorOutlierSign = sign;
+                            peer.calib.anchorOutliers = 0;
+                        }
+                        // Delayed peer AFs (+5..50 ms in the same EAW) require 5 consecutive
+                        // late frames; early recovery (< -5 ms) or true master jumps (>= +50 ms)
+                        // re-lock in 2 frames.
+                        const uint8_t need = (err > kPeerOutlierUs && err < kPeerDelayedAfMaxUs) ? 5 : 2;
+                        if (++peer.calib.anchorOutliers < need) {
+                            acceptAnchor = false;
+                            ++peer.calib.anchorRejects;
+                        } else {
+                            peer.calib.anchorOutliers = 0;
+                            peer.calib.anchorOutlierSign = 0;
+                            if (index == fListenPeer)
+                                fPeerLastErrUs = err;
+                            if (index == fListenPeer && old.hasChannels &&
+                                (err > kMaxAnchorJitterUs || err < -kMaxAnchorJitterUs)) {
+                                peer.calib.invalidate();
+                                fPeerPhaseJumps++;
+                            }
+                        }
+                    } else {
+                        peer.calib.anchorOutliers = 0;
+                        peer.calib.anchorOutlierSign = 0;
+                        if (index == fListenPeer)
+                            fPeerLastErrUs = err;
+                        // Min-latency tracking: accept early/exact anchors immediately and
+                        // gently damp small positive jitter to follow crystal drift only.
+                        if (err > 0)
+                            acceptedBoundary = expectedBoundary + MIN(err / 4, (int64_t)250);
+                    }
+                } else {
+                    peer.calib.anchorOutliers = 0;
+                    peer.calib.anchorOutlierSign = 0;
+                }
+                if (acceptAnchor) {
+                    peer.refUs = acceptedBoundary;
+                    peer.refSeq = newRefSeq;
+                    peer.pm = ItlAWDL::kPeerAwPerEaw;
+                    peer.slotUs = slot;
+                }
                 sync = true;
                 /*
                  * The reference boundary comes from one frame's down counter, and
@@ -2768,7 +2912,7 @@ listenerTransfer(const ieee80211com *ic, uint64_t now) const
     const bool auxiliary = ic->ic_awdl_listener_rx_chan && ic->ic_awdl_listener_rx_chan != listener;
     if (auxiliary && peer->lastDataRxChan != listener)
         return nullptr;
-    const uint64_t last = auxiliary ? peer->lastDataRxUs : MAX(peer->lastDataRxUs, peer->lastDataTxUs);
+    const uint64_t last = MAX(peer->lastDataRxUs, peer->lastDataTxUs);
     return last && last <= now && now - last <= kPeerCacheActiveUs ? peer : nullptr;
 }
 
@@ -2778,7 +2922,9 @@ static bool awdlNeedsStationBreak(const ieee80211com *ic)
         ic->ic_state == IEEE80211_S_SCAN)
         return false;
     return ic->ic_state != IEEE80211_S_RUN || !ic->ic_bss ||
-        ic->ic_bss->ni_chan != &ic->ic_channels[ic->ic_awdl_listener_chan];
+        !ic->ic_bss->ni_chan || ic->ic_bss->ni_chan == IEEE80211_CHAN_ANYC ||
+        ieee80211_chan2ieee(const_cast<ieee80211com *>(ic), ic->ic_bss->ni_chan) !=
+            ic->ic_awdl_listener_chan;
 }
 
 uint8_t AirportItlwmAWDLInterface::
@@ -2817,8 +2963,9 @@ ownChannelAt(uint16_t seq, uint64_t nowUs) const
         return ic->ic_awdl_listener_rx_chan;
     if (ic && (ic->ic_awdl_listener_chan == 44 || ic->ic_awdl_listener_chan == 149 ||
         (ic->ic_awdl_listener_chan == 6 && ic->ic_awdl_target_5g_chan))) {
-        // Outside transfers, keep both pairs of Wi-Fi slots.
-        if (stationPair)
+        // Outside transfers, keep both pairs of Wi-Fi slots only when the station
+        // is on a different channel and actually needs off-channel station breaks.
+        if (stationPair && awdlNeedsStationBreak(ic))
             return 0;
         return ic->ic_awdl_listener_chan;
     }
@@ -3012,7 +3159,7 @@ scheduleOwnListen(uint64_t afterUs, uint64_t requestAfterUs)
                 list[n++] = ch;
         }
         if (homeOnly || listener) {
-            huntChan = homeOnly ? home : listener;
+            huntChan = homeOnly ? home : (rxChannel ? rxChannel : listener);
         } else if (observed && isset(ic->ic_chan_active, observed)) {
             huntChan = observed;
         } else if (n) {
@@ -3038,6 +3185,53 @@ scheduleOwnListen(uint64_t afterUs, uint64_t requestAfterUs)
     const bool usePeer = awPeerListenAllowed() && peer;
     const bool transferring = fChanSeq[kChanSeqCount] == ItlAWDL::kPeerSeqEntries &&
         listenerTransfer(ic, now);
+    // When our standing 5 GHz IBSS sits on ch 44 (e.g. BE200 under CN where 149 lacks IBSS)
+    // and AWDL has active discovery/transfer demand while the peer has not yet added 44,
+    // actively meet its ch 6 slots even when they overlap our standing 44 slots.
+    // Include fAwdlTrafficMask and recent multicast mDNS TX (fGroupRepeatLastDueUs) so
+    // macOS Infra Priority (which caps active5gSlots to 3 < 4) does not suppress ch 6
+    // discovery during active AirDrop resolution.
+    const bool awdlActiveDemand = fHighDutyChanSeq || fAwdlTrafficMask != 0 ||
+        fLowLatencyDataQCount || (fDataPlane && fDataPlane->txCount()) ||
+        (fTxPeerUs && now >= fTxPeerUs && now - fTxPeerUs <= kPeerReplaceUs) ||
+        (fGroupRepeatLastDueUs && now >= fGroupRepeatLastDueUs &&
+         now - fGroupRepeatLastDueUs <= kPeerReplaceUs);
+    // When our standing 5 GHz IBSS sits on ch 44 (e.g. BE200 under CN where 149 lacks IBSS)
+    // and the tracked peer has not yet added 44 to its channel sequence, actively meet its
+    // ch 6 slots even when they overlap our standing 44 slots. Do not gate on
+    // peer->lastDataRxChan != listener: after an earlier transfer finishes and the peer
+    // drops back to Low Power [6, 149], lastDataRxChan remains 44 on the cached record and
+    // would otherwise permanently block ch 6 re-convergence (-65553 resolveFailure).
+    const bool peerMissingListener = usePeer && listener && rxChannel &&
+        rxChannel != listener && !transferring &&
+        !memchr(peer->channels, listener, sizeof(peer->channels));
+    // When parked on 5 GHz IBSS with no fresh peer, a fixed ch 6 slot (entry 8, period 16)
+    // stays permanently out of phase with a Low Power peer (ch 6 only on slots 0 & 8, 87.5%
+    // blind). Step ch 6 AUX ROC on a stride coprime to 8 (every 5 slots = 328 ms under active
+    // AirDrop/mDNS demand -> all 8 mod-8 phases in 2.6 s; every 15 slots = 983 ms when idle
+    // -> all 8 phases in 7.8 s at ~1 ROC/s) while keeping ch 44 IBSS up continuously.
+    const bool ch6PhaseSweep = !usePeer && listener && rxChannel && rxChannel != listener &&
+        !transferring && (!protectOwnSlots || isset(ic->ic_chan_active, rxChannel));
+    const uint32_t ch6SweepStride = awdlActiveDemand ? 5U : 15U;
+    const auto isCh6SweepSlot = [&](uint16_t s) -> bool {
+        if (!ch6PhaseSweep)
+            return false;
+        // Never sweep within 2 slots of our advertised Slot 8 (ch 6) so fInfraNextRocUs
+        // (102.4 ms AP beacon guard) never blocks or delays Slot 8, and Slot 8 never
+        // delays a sweep slot. Remaining slots {0..5, 11..15} still cover all 8 mod-8 phases.
+        const unsigned idx = channelSequenceIndex(s);
+        if (idx >= 6 && idx <= 10)
+            return false;
+        return (uint32_t(s / pm) % ch6SweepStride) == 0;
+    };
+    const auto ch6SweepHalfOffset = [&](uint16_t s) -> int64_t {
+        if (!ch6PhaseSweep)
+            return 0;
+        // Sweep all 8 mod-8 slots at +0 ms first, then all 8 slots at +32.8 ms (half-slot)
+        // so even a narrow 16 TU (16.4 ms) Low Power AW is guaranteed to be covered.
+        const uint32_t sweepIdx = uint32_t(s / pm) / ch6SweepStride;
+        return ((sweepIdx >> 3) & 1U) ? (slot / 2) : 0;
+    };
     const uint32_t halfCycleTU = uint32_t(slot / IEEE80211_DUR_TU) * (ItlAWDL::kPeerSeqEntries / 2);
     struct ListenWindow {
         uint64_t requestUs, endUs, txStartUs;
@@ -3051,13 +3245,22 @@ scheduleOwnListen(uint64_t afterUs, uint64_t requestAfterUs)
         for (int i = 0; i < 32; i++, k++) {
             uint16_t seq = (uint16_t)(fRefSeq + k * pm);
             uint8_t chan = ownChannelAt(seq, now);
+            // Always preserve our own advertised Slot 8 (ch 6, +0 ms) even while sweeping
+            // other slots: once a peer hears any sweep frame and elects us master, it syncs
+            // to our advertised Slot 8 and drops us in 3.2 s if we skip Slot 8.
+            const bool isOwnRxSlot = chan == rxChannel;
+            const bool usedSweep = !isOwnRxSlot && isCh6SweepSlot(seq);
+            if (usedSweep)
+                chan = rxChannel;
             // A planned STA break must survive peer-window and observed-channel recovery.
             if (!chan && transferring)
                 continue;
             const int64_t slotStart = fRefUs + k * slot;
-            int64_t listenStart = slotStart, listenEnd = slotStart + slot;
+            const int64_t sweepShift = usedSweep ? ch6SweepHalfOffset(seq) : 0;
+            int64_t listenStart = slotStart + sweepShift, listenEnd = slotStart + slot + sweepShift;
             const bool peerWindow = usePeer && (homeOnly || !chan || (chan == home && !allowHome));
             const bool observedWindow = !chan && observedTrafficChannel;
+            bool usedPeerWindow = false;
             if (observedWindow) {
                 // ADDBA can reveal the peer's channel before we have its AW sequence.
                 chan = observedTrafficChannel;
@@ -3075,16 +3278,51 @@ scheduleOwnListen(uint64_t afterUs, uint64_t requestAfterUs)
                 if (chan) {
                     listenStart = overlap.startUs;
                     listenEnd = overlap.endUs;
+                    if (listener && rxChannel && rxChannel != listener && chan == rxChannel) {
+                        const int64_t pSlot = floorDiv(overlap.startUs - peer->refUs, (int64_t)peer->slotUs);
+                        const int64_t pSlotEnd = peer->refUs + (pSlot + 1) * (int64_t)peer->slotUs;
+                        listenEnd = MAX(listenEnd, pSlotEnd);
+                    }
+                    usedPeerWindow = true;
+                }
+            } else if (peerMissingListener && chan == listener) {
+                const auto overlap = ItlAWDL::peerWindow(MAX(slotStart, (int64_t)searchFrom),
+                    slotStart + slot, peer->refUs, peer->slotUs,
+                    [&](int64_t t) { return peerChannelAt(*peer, (uint64_t)t); },
+                    [&](unsigned pc) { return pc == rxChannel; });
+                if (overlap.channel == rxChannel) {
+                    const int64_t pSlot = floorDiv(overlap.startUs - peer->refUs, (int64_t)peer->slotUs);
+                    const int64_t pSlotEnd = peer->refUs + (pSlot + 1) * (int64_t)peer->slotUs;
+                    chan = overlap.channel;
+                    listenStart = overlap.startUs;
+                    listenEnd = MAX(overlap.endUs, pSlotEnd);
+                    usedPeerWindow = true;
                 }
             }
             if (!chan || (!allowHome && chan == home) || (listener && chan != listener && chan != rxChannel) ||
                 (transferring && chan == rxChannel) ||
                 (protectOwnSlots && !isset(ic->ic_chan_active, chan)))
                 continue;
-            if (!peerWindow && !observedWindow) {
+            if (!usedPeerWindow && !observedWindow && !usedSweep) {
                 unsigned run = 1;
-                while (run < 16 && ownChannelAt((uint16_t)(seq + run * pm), now) == chan)
+                while (run < 16) {
+                    const uint16_t nextSeq = (uint16_t)(seq + run * pm);
+                    const uint8_t nextChan = ownChannelAt(nextSeq, now);
+                    if (isCh6SweepSlot(nextSeq))
+                        break;
+                    if (nextChan != chan)
+                        break;
+                    if (peerMissingListener && chan == listener) {
+                        const int64_t nextStart = slotStart + run * slot;
+                        const auto nextOverlap = ItlAWDL::peerWindow(nextStart, nextStart + slot,
+                            peer->refUs, peer->slotUs,
+                            [&](int64_t t) { return peerChannelAt(*peer, (uint64_t)t); },
+                            [&](unsigned pc) { return pc == rxChannel; });
+                        if (nextOverlap.channel == rxChannel)
+                            break;
+                    }
                     run++;
+                }
                 listenEnd = slotStart + run * slot;
             }
             // A late wakeup can still use the remainder of an advertised slot.
@@ -3093,11 +3331,13 @@ scheduleOwnListen(uint64_t afterUs, uint64_t requestAfterUs)
                 continue;
             // Standing listeners without a firmware dwell cap (e.g. BE200 IBSS/GO) do not need
             // artificial 160 TU (163.8 ms) splits that trigger mid-run kDataMarginUs TX stalls.
-            // An off-channel ch 6 coex ROC is capped at 32 TU so it finishes well before slot 9.
+            // Cap off-channel ch 6 coex ROC at 56 TU (56 - 12 TU MLD start reserve = 44 TU on-air,
+            // covering ~[-4ms .. +38ms] of the 65.5 ms slot so Apple MIFs sent at +23.5 ms (down=41)
+            // are reliably caught, while still finishing before the next 64 TU slot).
             const bool coexAuxRoc = listener && rxChannel && rxChannel != listener && chan == rxChannel;
             uint32_t dwell = (uint32_t)((listenEnd - start) / IEEE80211_DUR_TU);
             if (coexAuxRoc)
-                dwell = MIN(dwell, 32U);
+                dwell = MIN(dwell, 56U);
             else if (!listener || chan != listener || standingLimit)
                 dwell = MIN(dwell, fListenDwellTU);
             else if (!transferring || awdlNeedsStationBreak(ic))
@@ -3112,8 +3352,8 @@ scheduleOwnListen(uint64_t afterUs, uint64_t requestAfterUs)
             if (standingLimit)
                 dwell = MIN(dwell, standingLimit);
             const uint64_t txStart = protectedListen ? (uint64_t)listenStart :
-                (peerWindow || observedWindow) ? 0 : (uint64_t)slotStart;
-            return { (uint64_t)start, (uint64_t)listenEnd, txStart, dwell, chan, peerWindow };
+                (usedPeerWindow || observedWindow) ? 0 : (uint64_t)slotStart;
+            return { (uint64_t)start, (uint64_t)listenEnd, txStart, dwell, chan, usedPeerWindow };
         }
         return {};
     };
@@ -3267,7 +3507,10 @@ listenTimerFired(OSObject *owner, IOTimerEventSource *timer)
             const bool scanYield = !previousListener &&
                 ((associated && ic->ic_wcl_scan_requested) || (ic->ic_flags & IEEE80211_F_BGSCAN));
 #ifdef AIRPORT_WCL
-            if (scanYield && associated && ic->ic_wcl_scan_requested && !ic->ic_wcl_scan_restart &&
+            // Yield an ongoing multi-channel background scan even when a standing
+            // GO listener is up (previousListener != 0); otherwise a 6.4 s scan
+            // blocks active AirDrop handshakes until the peer returns to Low Power.
+            if (associated && ic->ic_wcl_scan_requested && !ic->ic_wcl_scan_restart &&
                 (that->fHighDutyChanSeq || that->fLowLatencyDataQCount ||
                  (that->fDataPlane && that->fDataPlane->txCount()))) {
                 auto *infra = static_cast<AirportItlwmSkywalkInterface *>(that->fController->fNetIf);
@@ -3358,21 +3601,84 @@ setTxReclaimHook(bool enabled)
             auto *controller = OSDynamicCast(AirportItlwm, IC2IFP(ic)->controller);
             auto *that = controller ? controller->fAWDLIf : nullptr;
             // IWX delivers completions on the controller workloop that owns fTxTimer.
-            // Clearing the backoff coalesces later completions until another stall.
-            if (!that || !that->fTxBackoffUntilUs || !that->fAWRunning ||
+            // Drain synchronously on reclaim to eliminate 0.5-1.5 ms Mach timer stalls
+            // between consecutive A-MPDU waves; fall back to fTxTimer only if not ready.
+            if (!that || !that->fAWRunning || that->fInFlushData ||
                 ((!that->fDataPlane || !that->fDataPlane->txCount()) && !that->fLowLatencyDataQCount))
                 return;
             const uint64_t now = hostUs();
             if (now < that->fTxSlotUs || now >= that->fTxEndUs)
                 return;
+            const bool wasBackpressure = that->fTxBackoffUntilUs != 0;
+            const bool dataDueNow = (that->fTxPending & kTxPendingData) &&
+                now >= that->fTxSlotUs + that->fTxDataUs;
+            if (!wasBackpressure && !dataDueNow)
+                return;
             that->fTxBackoffUntilUs = 0;
+            if (that->drainDataNow(now))
+                return;
             that->fTxPending |= kTxPendingData;
             that->fTxDataUs = MAX(now - that->fTxSlotUs, kTxDataAtUs);
             that->fTxPollUs = 0;
             that->scheduleTxTimer();
         } : nullptr;
+        ic->ic_awdl_tx_uc_result = *static_cast<bool *>(arg) ? +[](ieee80211com *ic,
+            const uint8_t *peer, uint8_t chan, uint16_t frameLen, bool acked) {
+            auto *controller = OSDynamicCast(AirportItlwm, IC2IFP(ic)->controller);
+            auto *that = controller ? controller->fAWDLIf : nullptr;
+            if (that)
+                that->onAwdlTxUcResult(peer, chan, frameLen, acked);
+        } : nullptr;
         return kIOReturnSuccess;
     }, this, &enabled);
+}
+
+void AirportItlwmAWDLInterface::
+onAwdlTxUcResult(const uint8_t *peer, uint8_t chan, uint16_t frameLen, bool acked)
+{
+    if (!fAWRunning || !peer || !IEEE80211_ADDR_EQ(peer, fShortTxRetry.peer))
+        return;
+    if (acked) {
+        fShortTxRetry.armed = false;
+        fShortTxRetry.pending = false;
+        return;
+    }
+    if (!fShortTxRetry.armed || fShortTxRetry.channel != chan ||
+        fShortTxRetry.length != frameLen)
+        return;
+    // Consume immediately so a failed short frame can retry at most once.
+    fShortTxRetry.armed = false;
+    const uint64_t now = hostUs();
+    if (!fTxTimer || chan != fTxChan || now < fTxSlotUs || now >= fTxEndUs)
+        return;
+    uint64_t dueUs = now + 14000ULL;
+    if (const auto *sched = findPeerSchedule(peer, now)) {
+        if (sched->slotUs && sched->pm) {
+            const auto view = toScheduleView(*sched);
+            if (ItlAWDL::peerChannelAt(view, dueUs) == chan &&
+                ItlAWDL::peerChannelAt(view, dueUs + 10000ULL) == chan) {
+                // Retry once 14 ms later inside the same on-channel slot (e.g. +5 ms miss -> +27 ms hit).
+            } else {
+                // Current slot is nearly over: stagger +20 ms into the peer's next slot on chan.
+                const int64_t curSlot = ItlAWDL::slotIndexAt(view, now);
+                dueUs = fTxEndUs;
+                for (int64_t step = 1; step <= ItlAWDL::kPeerSeqEntries; ++step) {
+                    if (ItlAWDL::peerChannelForSlot(view, curSlot + step) == chan) {
+                        const uint64_t nextStart = static_cast<uint64_t>(
+                            view.refUs + (curSlot + step) * static_cast<int64_t>(view.slotUs));
+                        dueUs = nextStart + 20000ULL;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (dueUs + 4096ULL < fTxEndUs) {
+        fShortTxRetry.dueUs = dueUs;
+        fShortTxRetry.defers = 0;
+        fShortTxRetry.pending = true;
+        scheduleTxTimer();
+    }
 }
 
 void AirportItlwmAWDLInterface::
@@ -3392,6 +3698,8 @@ scheduleTx(uint8_t chan, uint64_t slotStartUs, uint64_t windowEndUs)
     fTxBackoffUntilUs = 0;
     fTxUnicastMIUs = 0;
     fTxMIRetryUs = 0;
+    if (fShortTxRetry.pending && fShortTxRetry.channel != chan)
+        fShortTxRetry.pending = false;
     for (const auto &request : fPendingUnicastMI) {
         if (request.expiresUs > slotStartUs) {
             fTxUnicastMIUs = slotStartUs;
@@ -3502,7 +3810,7 @@ nextMiTxUs(uint64_t now)
             break;
         const uint64_t end = fTxPeriodicSync ? MIN(fTxEndUs, uint64_t(boundary + slot)) : fTxEndUs;
         const uint16_t seq = uint16_t(fRefSeq + k * presenceMode());
-        if (!(fTxMIBitmap & (1U << channelSequenceIndex(seq))))
+        if (!discoveryChan && !(fTxMIBitmap & (1U << channelSequenceIndex(seq))))
             continue;
         const uint64_t retry = k == fNextMiSlotK ? fTxMIRetryUs : 0;
         const uint64_t at = MAX(uint64_t(start) + miOffsetUs, retry);
@@ -3524,6 +3832,8 @@ scheduleTxTimer()
         next = MIN(next, MAX(fTxSlotUs + fTxDataUs, fTxBackoffUntilUs));
     if (fTxUnicastMIUs)
         next = MIN(next, fTxUnicastMIUs);
+    if (fShortTxRetry.pending && fShortTxRetry.dueUs)
+        next = MIN(next, fShortTxRetry.dueUs);
     next = MAX(next, fTxPollUs);
     if (next >= fTxEndUs)
         next = UINT64_MAX;
@@ -3609,8 +3919,16 @@ txTimerFired(OSObject *owner, IOTimerEventSource *)
     };
     if (miFirst)
         announce();
-    if (discoveryChan && miFirst && miSentThisTick)
-        that->fNextPsfUs = that->fPsfRetryUs = 0;
+    if (discoveryChan && miFirst && miSentThisTick) {
+        // Send follow-up PSFs every ~14 TU (+0/+14/+28 TU, capped at +32 TU) across the
+        // 44 TU MLD ch 6 AUX ROC while alternating ANT_A/ANT_B in HAL so all 3 frames
+        // span ~30 ms across every 16 TU AW phase while finishing well before ROC close.
+        const uint64_t followUp = hostUs() + 14 * 1024;
+        const uint64_t ch6CapUs = MIN(that->fTxEndUs, that->fTxSlotUs + 32 * 1024);
+        that->fNextPsfUs = (followUp < ch6CapUs && followUp + 6 * 1024 < that->fTxEndUs) ?
+            followUp : 0;
+        that->fPsfRetryUs = 0;
+    }
     const uint64_t psfNow = hostUs();
     if (that->fNextPsfUs && psfNow >= MAX(that->fNextPsfUs, that->fPsfRetryUs) &&
         psfNow < that->fTxEndUs) {
@@ -3637,6 +3955,12 @@ txTimerFired(OSObject *owner, IOTimerEventSource *)
                 nextPsf += uint64_t(slot);
             that->fNextPsfUs = nextPsf;
             that->fPsfRetryUs = 0;
+        } else if (discoveryChan) {
+            const uint64_t followUp = psfNow + 14 * 1024;
+            const uint64_t ch6CapUs = MIN(that->fTxEndUs, that->fTxSlotUs + 32 * 1024);
+            that->fNextPsfUs = (followUp < ch6CapUs && followUp + 6 * 1024 < that->fTxEndUs) ?
+                followUp : 0;
+            that->fPsfRetryUs = 0;
         } else {
             that->fNextPsfUs = that->fPsfRetryUs = 0;
         }
@@ -3645,8 +3969,27 @@ txTimerFired(OSObject *owner, IOTimerEventSource *)
         announce();
     if (that->fTxUnicastMIUs && now >= that->fTxUnicastMIUs)
         that->sendPendingUnicastMI(hostUs());
+    if (that->fShortTxRetry.pending && now >= that->fShortTxRetry.dueUs) {
+        that->fShortTxRetry.pending = false;
+        const uint64_t retryNow = hostUs();
+        if (awDataAllowed() && ic->ic_awdl_tx &&
+            that->fShortTxRetry.channel == that->fTxChan &&
+            retryNow + 4096ULL < that->fTxEndUs) {
+            const int err = ic->ic_awdl_tx(ic, that->fTxChan,
+                sShortTxRetryFrame, that->fShortTxRetry.length);
+            if (!err) {
+                ++that->fShortTxRetries;
+            } else if (awdlDataTransient(err) && that->fShortTxRetry.defers < 3 &&
+                retryNow + 6144ULL < that->fTxEndUs) {
+                ++that->fShortTxRetry.defers;
+                that->fShortTxRetry.dueUs = retryNow + 2048ULL;
+                that->fShortTxRetry.pending = true;
+            }
+        }
+    }
     if ((that->fTxPending & kTxPendingData) && elapsed >= that->fTxDataUs &&
-        now >= that->fTxBackoffUntilUs) {
+        now >= that->fTxBackoffUntilUs && !that->fInFlushData) {
+        that->fInFlushData = true;
         that->fTxBackoffUntilUs = 0;
         uint64_t retryAt = that->fTxEndUs;
         if (awDataAllowed()) {
@@ -3661,9 +4004,10 @@ txTimerFired(OSObject *owner, IOTimerEventSource *)
             that->updatePeerChannels(ic, now);
         }
         if (retryAt < that->fTxEndUs)
-            that->fTxDataUs = retryAt - that->fTxSlotUs;
+            that->fTxDataUs = retryAt > that->fTxSlotUs ? retryAt - that->fTxSlotUs : kTxDataAtUs;
         else
             that->fTxPending &= ~kTxPendingData;
+        that->fInFlushData = false;
     }
     that->scheduleTxTimer();
     const auto currentMgmt = that->fTxPSF + that->fTxMI + that->fTxRefused;
@@ -3994,35 +4338,185 @@ sendPendingUnicastMI(uint64_t now)
     }
 }
 
+bool AirportItlwmAWDLInterface::
+peerBulkTxActive(const uint8_t *address, uint64_t now) const
+{
+    if (!address || IEEE80211_IS_MULTICAST(address))
+        return false;
+    for (const auto &peer : fPeers) {
+        if ((peer.seenUs || peer.observedUs) && IEEE80211_ADDR_EQ(&peer.mac, address)) {
+            return peer.bulkTxCount >= 8 && peer.lastDataTxUs &&
+                now >= peer.lastDataTxUs && now - peer.lastDataTxUs < 2000000ULL;
+        }
+    }
+    return false;
+}
+
+uint64_t AirportItlwmAWDLInterface::
+dataFrameGateMarginUs(const uint8_t *destination, size_t length, bool lowLatency,
+    unsigned queueCount, uint64_t now) const
+{
+    if (lowLatency || !destination || IEEE80211_IS_MULTICAST(destination))
+        return kDataMarginUs;
+    // During an active bulk transfer all TID 0 unicast frames share q13's TX BlockAck
+    // session: keep bulk and active-burst frames behind the bulk tail-drain guard so a
+    // stray slot-end packet cannot trigger 0x83 -> 15x BAR -> DELBA on q13.
+    // Exception: if the peer has been stalled > 300 ms with only 1-2 tiny (< 300 B)
+    // QUIC PTO/ACK probes waiting, allow the short margin so QUIC recovers inside a
+    // 1-slot window instead of timing out over 10 seconds.
+    if (peerBulkTxActive(destination, now)) {
+        if (queueCount <= 2 && length < 300) {
+            for (const auto &peer : fPeers) {
+                if ((peer.seenUs || peer.observedUs) &&
+                    IEEE80211_ADDR_EQ(&peer.mac, destination)) {
+                    if (peer.lastDataTxUs && now >= peer.lastDataTxUs &&
+                        now - peer.lastDataTxUs > 300000ULL)
+                        return kShortDataMarginUs;
+                    break;
+                }
+            }
+        }
+        return kDataMarginUs;
+    }
+    // Cold-start handshake: small frames (< 600 B) or a lone <= 1350 B QUIC Initial
+    // use the short tail margin so connections establish promptly in narrow slots.
+    if (length < 600 || (queueCount == 1 && length <= 1350))
+        return kShortDataMarginUs;
+    return kDataMarginUs;
+}
+
+bool AirportItlwmAWDLInterface::
+drainDataNow(uint64_t now)
+{
+    if (fInFlushData || !fAWRunning || !fTxTimer || !awDataAllowed())
+        return false;
+    if (!fTxTimer->getWorkLoop() || !fTxTimer->getWorkLoop()->inGate())
+        return false;
+    if (now < fTxSlotUs + kTxDataAtUs || now >= fTxEndUs)
+        return false;
+    ieee80211com *ic = fController ? fController->fHalService->get80211Controller() : nullptr;
+    if (!ic || (ic->ic_awdl_listener_tx_chan && fTxChan == ic->ic_awdl_listener_tx_chan))
+        return false;
+    if (ic->ic_awdl_tx_ready && !ic->ic_awdl_tx_ready(ic, fTxChan))
+        return false;
+    if ((!fDataPlane || !fDataPlane->txCount()) && !fLowLatencyDataQCount)
+        return false;
+
+    fInFlushData = true;
+    fTxBackoffUntilUs = 0;
+    uint64_t retryAt = fTxEndUs;
+    flushData(ic, true, now, retryAt);
+    flushData(ic, false, now, retryAt);
+    if ((!fDataPlane || !fDataPlane->txCount()) && !fLowLatencyDataQCount) {
+        for (auto &peer : fPeers) {
+            if (peer.gateHoldState.paused)
+                peer.gateHoldState.step(false, now);
+        }
+    }
+    updatePeerChannels(ic, now);
+    if (retryAt < fTxEndUs) {
+        fTxPending |= kTxPendingData;
+        fTxDataUs = retryAt > fTxSlotUs ? retryAt - fTxSlotUs : kTxDataAtUs;
+    } else {
+        fTxPending &= ~kTxPendingData;
+    }
+    fTxPollUs = 0;
+    fInFlushData = false;
+    scheduleTxTimer();
+    return true;
+}
+
 void AirportItlwmAWDLInterface::
 kickDataTx(uint64_t now, const uint8_t *destination, size_t minLen, bool lowLatency)
 {
+    const ieee80211com *ic = fController ? fController->fHalService->get80211Controller() : nullptr;
+#ifdef AIRPORT_WCL
+    if (fAWRunning && ic && ic->ic_state == IEEE80211_S_RUN &&
+        ic->ic_wcl_scan_requested && !ic->ic_wcl_scan_restart && fController->fNetIf) {
+        auto *infra = static_cast<AirportItlwmSkywalkInterface *>(fController->fNetIf);
+        if (infra)
+            infra->yieldWCLScanToAWDL();
+    }
+#endif
     if (!fAWRunning || !fTxTimer || now < fTxSlotUs || now >= fTxEndUs)
         return;
-    const ieee80211com *ic = fController ? fController->fHalService->get80211Controller() : nullptr;
     if (ic && ic->ic_awdl_listener_tx_chan && fTxChan == ic->ic_awdl_listener_tx_chan)
         return;
     const uint64_t start = MAX(MAX(fTxSlotUs + kTxDataAtUs, now), fTxBackoffUntilUs);
     if (start >= fTxEndUs)
         return;
     const uint64_t scheduled = (fTxPending & kTxPendingData) ? fTxSlotUs + fTxDataUs : fTxEndUs;
-    if (scheduled <= start)
+    if (scheduled <= start) {
+        // If data is already due right now (no backoff), drain synchronously instead of
+        // waiting on the Mach timer coalescing window.
+        if (start == now)
+            drainDataNow(now);
         return;
+    }
     uint64_t next = scheduled;
+    const unsigned skyCount = fDataPlane ? fDataPlane->txCount() : 0;
     if (destination && minLen) {
-        next = dataTxTime(destination, fTxChan, start, fTxEndUs, false, nullptr,
-            dataFrameMarginUs(destination, minLen, lowLatency));
+        const unsigned qCount = lowLatency ? fLowLatencyDataQCount : skyCount;
+        const uint64_t margin = dataFrameGateMarginUs(destination, minLen, lowLatency, qCount, start);
+        next = dataTxTime(destination, fTxChan, start, fTxEndUs, false, nullptr, margin);
     } else {
         if (fDataPlane) {
-            for (unsigned i = 0; i < fDataPlane->txCount() && next > start; ++i) {
+            // Deduplicate (destination, marginClass) probes so RX callbacks never spin
+            // evaluateSendGate() thousands of times across a deep TX queue on the workloop.
+            struct CheckedDst {
+                uint8_t addr[IEEE80211_ADDR_LEN];
+                uint8_t marginMask;
+            };
+            CheckedDst checked[nitems(fPeers)] = {};
+            unsigned checkedCount = 0;
+            uint8_t targetMask = 0;
+            for (unsigned i = 0; i < skyCount && next > start; ++i) {
                 size_t len;
                 uint64_t queuedUs;
                 const auto *frame = fDataPlane->txFrameAt(i, len, queuedUs);
                 if (!frame || (destination && !IEEE80211_ADDR_EQ(destination, frame)) || queuedUs >= next)
                     continue;
+                const uint64_t margin = dataFrameGateMarginUs(frame, len, false, skyCount, start);
+                const uint8_t mBit = (margin == kShortDataMarginUs) ? 1U : 2U;
+                if (queuedUs <= start) {
+                    if (destination) {
+                        if (targetMask & mBit)
+                            continue;
+                        targetMask |= mBit;
+                    } else {
+                        bool dup = false;
+                        for (unsigned c = 0; c < checkedCount; ++c) {
+                            if (IEEE80211_ADDR_EQ(checked[c].addr, frame)) {
+                                if (checked[c].marginMask & mBit)
+                                    dup = true;
+                                else
+                                    checked[c].marginMask |= mBit;
+                                break;
+                            }
+                        }
+                        if (dup)
+                            continue;
+                        if (checkedCount < nitems(checked)) {
+                            bool found = false;
+                            for (unsigned c = 0; c < checkedCount; ++c) {
+                                if (IEEE80211_ADDR_EQ(checked[c].addr, frame)) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found) {
+                                IEEE80211_ADDR_COPY(checked[checkedCount].addr, frame);
+                                checked[checkedCount].marginMask = mBit;
+                                checkedCount++;
+                            }
+                        }
+                    }
+                }
                 const uint64_t at = dataTxTime(frame, fTxChan, MAX(start, queuedUs), fTxEndUs,
-                    false, nullptr, dataFrameMarginUs(frame, len, false));
+                    false, nullptr, margin);
                 next = MIN(next, at);
+                if (destination && targetMask == 3U)
+                    break;
             }
         }
         if (destination && fLowLatencyDataQCount && next > start) {
@@ -4038,6 +4532,8 @@ kickDataTx(uint64_t now, const uint8_t *destination, size_t minLen, bool lowLate
             }
         }
     }
+    if (next == now && drainDataNow(now))
+        return;
     if (next >= scheduled)
         return;
     fTxPending |= kTxPendingData;
@@ -4251,8 +4747,12 @@ flushData(ieee80211com *ic, bool lowLatency, uint64_t now, uint64_t &retryAt)
             // backend's existing aggregation queue; LLW keeps its TID 6.
             qos = !group && (lowLatency ? ic->ic_awdl_llw_qos : ic->ic_awdl_tx_qos);
             const size_t overhead = header + (qos ? 2 : 0);
-            const uint64_t marginUs = dataFrameMarginUs(eh, length, lowLatency);
-            const bool shortFrame = marginUs == kShortDataMarginUs;
+            // Separate send-gate margin from A-MSDU eligibility: never classify >= 600 B
+            // data packets as shortFrame when count <= 2 (which previously disabled 2-in-1
+            // A-MSDU on 2-packet batches AND bypassed bulk tail-drain protection).
+            const uint64_t marginUs = dataFrameGateMarginUs(eh, length, lowLatency, count, now);
+            const bool shortMargin = marginUs == kShortDataMarginUs;
+            const bool shortFrame = !group && !lowLatency && length < 600;
             WaitingPeer *peerWait = nullptr;
             for (unsigned j = 0; !group && j < waitingCount; j++) {
                 if (IEEE80211_ADDR_EQ(waiting[j].address, eh)) {
@@ -4261,7 +4761,7 @@ flushData(ieee80211com *ic, bool lowLatency, uint64_t now, uint64_t &retryAt)
                 }
             }
             const uint64_t peerRetryAt = peerWait ?
-                MAX(peerWait->hardwareRetryAt, peerWait->scheduleRetryAt[shortFrame]) : 0;
+                MAX(peerWait->hardwareRetryAt, peerWait->scheduleRetryAt[shortMargin]) : 0;
             const auto rememberPeer = [&]() {
                 if (!peerWait && !group && waitingCount < nitems(waiting)) {
                     peerWait = &waiting[waitingCount++];
@@ -4322,7 +4822,7 @@ flushData(ieee80211com *ic, bool lowLatency, uint64_t now, uint64_t &retryAt)
                     else
                         ++fCoexGateAway;
                     if (auto *entry = rememberPeer())
-                        entry->scheduleRetryAt[shortFrame] = frameRetryAt;
+                        entry->scheduleRetryAt[shortMargin] = frameRetryAt;
                 }
                 return EAGAIN;
             }
@@ -4330,12 +4830,14 @@ flushData(ieee80211com *ic, bool lowLatency, uint64_t now, uint64_t &retryAt)
             const size_t frameLength = overhead + length - sizeof(eh);
             int result = buildFrame(i, eh, length, overhead, qos);
             bool peerHere = false;
+            const uint64_t amsduLookaheadUs = MAX(kDataMarginUs,
+                awdlBulkTailDrainUs(ic, fTxChan, !group && !shortMargin && length >= 600, false, txUs));
             for (auto &peer : fPeers) {
                 if (!peerScheduleFresh(peer, txUs) || !IEEE80211_ADDR_EQ(&peer.mac, eh))
                     continue;
                 const auto view = toScheduleView(peer);
                 peerHere = ItlAWDL::peerChannelAt(view, txUs) == fTxChan &&
-                    ItlAWDL::peerChannelAt(view, txUs + kDataMarginUs) == fTxChan;
+                    ItlAWDL::peerChannelAt(view, txUs + amsduLookaheadUs) == fTxChan;
                 break;
             }
             // Aggregate only while the peer is on our slot and the frame is not
@@ -4353,8 +4855,20 @@ flushData(ieee80211com *ic, bool lowLatency, uint64_t now, uint64_t &retryAt)
                     result = aggregateError;
                 }
             }
-            if (!result && sent == 1)
+            if (!result && sent == 1) {
                 result = transmit(ic, fTxChan, frame, frameLength);
+                if (!result && !group && !lowLatency &&
+                    frameLength <= sizeof(sShortTxRetryFrame)) {
+                    memcpy(sShortTxRetryFrame, frame, frameLength);
+                    IEEE80211_ADDR_COPY(fShortTxRetry.peer, eh);
+                    fShortTxRetry.length = static_cast<uint16_t>(frameLength);
+                    fShortTxRetry.channel = fTxChan;
+                    fShortTxRetry.defers = 0;
+                    fShortTxRetry.dueUs = 0;
+                    fShortTxRetry.armed = true;
+                    fShortTxRetry.pending = false;
+                }
+            }
             frameRetryAt = (result == EINPROGRESS && ic->ic_awdl_listener_tx_chan &&
                 fTxChan == ic->ic_awdl_listener_tx_chan) ? fTxEndUs : txUs + 1024;
             backpressure = result == EAGAIN || result == EBUSY || result == ENOBUFS ||
@@ -4387,9 +4901,11 @@ flushData(ieee80211com *ic, bool lowLatency, uint64_t now, uint64_t &retryAt)
         if (err) {
             if (sky && group && err == ETIMEDOUT)
                 fGroupExpired++;
-            if (!lowLatency)
+            if (!lowLatency) {
                 fDataTxErr++;
-            else if (ifp)
+                if (err == ETIMEDOUT)
+                    fDataTxTimedOut++;
+            } else if (ifp)
                 ifnet_stat_increment_out(ifp, 0, 0, 1);
         } else {
             if (qos && lowLatency)
@@ -4496,6 +5012,8 @@ beginDataPlane(const ether_addr &mac)
                  fDataPlane->reason()[0] ? fDataPlane->reason() : "unavailable");
     setProperty("AWDLDataPlane", state);
     setProperty("AWDLDataPlanePoolType", fDataPlane->poolType(), 32);
+    setProperty("AWDLDataPlaneTxPool", fDataPlane->txPoolPackets(), 32);
+    setProperty("AWDLDataPlaneRxPool", fDataPlane->rxPoolPackets(), 32);
     if (!started)
         AWDL_LOG("skywalk data plane unavailable: %s", fDataPlane->reason());
     return started;
@@ -4563,10 +5081,12 @@ publishDataState()
     setProperty("AWDLDataTxDropFull", fDataPlane ? fDataPlane->txDropFull() : 0, 64);
     setProperty("AWDLDataTxDeferred", fDataTxDeferred, 64);
     setProperty("AWDLDataTxErr", fDataTxErr, 64);
+    setProperty("AWDLDataTxTimedOut", fDataTxTimedOut, 64);
     setProperty("AWDLDataTxPending", dataPlaneActive() ? fDataPlane->txCount() : 0, 32);
     setProperty("AWDLDataTxAmsdu", fDataTxAmsdu, 64);
     setProperty("AWDLDataTxNotCommon", fDataTxNotCommon, 64);
     setProperty("AWDLDataTxHeard", fDataTxHeard, 64);
+    setProperty("AWDLShortTxRetries", fShortTxRetries, 64);
     setProperty("AWDLGroupInitial", fGroupInitial, 64);
     setProperty("AWDLGroupRepeated", fGroupRepeated, 64);
     setProperty("AWDLGroupRepeatQueued", fGroupRepeatQueued, 64);
@@ -5418,6 +5938,7 @@ init(IO80211Controller *controller, ether_addr *mac, unsigned int role, char con
     fPmState = 0;
     fDataTxDeferred = 0;
     fDataTxErr = 0;
+    fDataTxTimedOut = 0;
     fGroupInitial = 0;
     fGroupRepeated = 0;
     fGroupRepeatQueued = 0;
@@ -5430,6 +5951,9 @@ init(IO80211Controller *controller, ether_addr *mac, unsigned int role, char con
     fPeerCacheOps = 0;
     fDataTxNotCommon = 0;
     fDataTxHeard = 0;
+    memset(&fShortTxRetry, 0, sizeof(fShortTxRetry));
+    fShortTxRetries = 0;
+    fLastPubCoexPreemptHolds = 0;
     fCoexGateHolds = 0;
     fCoexGateAway = 0;
     fCoexGateDoze = 0;
@@ -5847,6 +6371,16 @@ publishCoexGateState()
         fLastPubPeerPauseForcedResumes = fPeerPauseForcedResumes;
         setProperty("AWDLPeerPauseForcedResumes", fPeerPauseForcedResumes, 64);
     }
+    if (const auto *ic = fController ? fController->fHalService->get80211Controller() : nullptr) {
+        const uint64_t preemptHolds = __atomic_load_n(&ic->ic_awdl_coex_preempt_holds, __ATOMIC_RELAXED);
+        if (preemptHolds != fLastPubCoexPreemptHolds) {
+            fLastPubCoexPreemptHolds = preemptHolds;
+            setProperty("AWDLCoexPreemptHolds", preemptHolds, 64);
+        }
+        const uint32_t bcnIntvalUs = __atomic_load_n(&ic->ic_awdl_home_beacon_intval_us, __ATOMIC_RELAXED);
+        if (bcnIntvalUs)
+            setProperty("AWDLHomeBeaconIntvalUs", bcnIntvalUs, 32);
+    }
 }
 
 void AirportItlwmAWDLInterface::
@@ -5878,6 +6412,10 @@ notePeerDataTx(const uint8_t *address, uint64_t now)
         return;
     for (auto &peer : fPeers) {
         if ((peer.seenUs || peer.observedUs) && IEEE80211_ADDR_EQ(&peer.mac, address)) {
+            if (!peer.lastDataTxUs || now < peer.lastDataTxUs || now - peer.lastDataTxUs > 2000000ULL)
+                peer.bulkTxCount = 0;
+            if (peer.bulkTxCount < 65000)
+                peer.bulkTxCount++;
             peer.lastDataTxUs = now;
             return;
         }
@@ -5888,6 +6426,7 @@ notePeerDataTx(const uint8_t *address, uint64_t now)
         IEEE80211_ADDR_COPY(&peer.mac, address);
     }
     peer.observedUs = now ? now : 1;
+    peer.bulkTxCount = 1;
     peer.lastDataTxUs = now;
 }
 

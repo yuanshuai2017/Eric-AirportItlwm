@@ -22,7 +22,9 @@ constexpr uint64_t kPeerPauseCeilingUs = 450000;  // Hard upper bound for firmwa
 constexpr uint64_t kGateHoldMaxUs = 1500000;      // Max send-gate hold (~1 full 16-slot peer cycle).
 constexpr uint64_t kPeerPauseHoldOffUs = 50000;   // Cooldown after a forced resume/open.
 constexpr unsigned kPeerDozeMaxEntries = 5;       // <= 5/16 entries on our channel => idle/dozing schedule.
-constexpr uint64_t kPeerDataActiveUs = 1000000;
+// Keep > 2 full 16-slot AWDL cycles (1 cycle = 1048.6 ms) so a 4-slot peer
+// (e.g. ch 44 under CN MCC) never falsely re-enters dozing between cycles.
+constexpr uint64_t kPeerDataActiveUs = 2500000;
 // scheduleTx starts data 4 ms into the first AW. Leave room for the frame.
 constexpr uint64_t kAwActiveWindowUs = 16 * 1024;
 constexpr uint64_t kGateLeadUs = 3 * 1024;        // Lead time after entering a new on-channel stretch.
@@ -70,8 +72,12 @@ struct PeerCalibration {
     uint32_t binFrames;
     uint32_t checkedFrames, awayFrames;
     uint32_t lastAwayEntry;
+    uint32_t cleanSeqStartEaw, cleanSeqFrames;
     uint32_t sequenceChanges, calibrations, decalibrations, refutations;
+    uint32_t anchorRejects;
     uint8_t offset;
+    uint8_t anchorOutliers;
+    int8_t anchorOutlierSign;
     bool calibrated;
     bool assumeZero;                   // policy: offset 0 usable before calibration, kept across invalidate()
     bool refuted;
@@ -84,6 +90,7 @@ struct PeerCalibration {
         for (unsigned i = 0; i < kPeerSeqEntries; ++i)
             misses[i] = 0;
         binFrames = checkedFrames = awayFrames = lastAwayEntry = 0;
+        cleanSeqStartEaw = cleanSeqFrames = 0;
         multipleAwayEntries = false;
     }
     // A new anchor or a changed sequence: the old evidence does not describe it.
@@ -92,6 +99,8 @@ struct PeerCalibration {
             ++decalibrations;
         calibrated = false;
         refuted = false;
+        anchorOutliers = 0;
+        anchorOutlierSign = 0;
         clearEvidence();
     }
     void noteSequenceChange() {
@@ -131,6 +140,26 @@ struct PeerCalibration {
             if (checkedFrames >= 400) {
                 checkedFrames = awayFrames = 0;
                 multipleAwayEntries = false;
+            }
+        } else if (assumeZero && refuted && !calibrated) {
+            // Recover zero-offset trust after one full clean sequence (~1 s) with no
+            // away-slot contradictions (adapted from ForbiddenItlwm b86487dc), so a
+            // transient burst glitch does not leave sendGate disabled for the transfer.
+            if (channels[entry] != ourChannel) {
+                cleanSeqFrames = 0;
+                cleanSeqStartEaw = 0;
+            } else {
+                const int32_t span = cleanSeqFrames ? static_cast<int32_t>(eaw - cleanSeqStartEaw) : 0;
+                if (!cleanSeqFrames || span < 0) {
+                    cleanSeqStartEaw = eaw;
+                    cleanSeqFrames = 1;
+                } else {
+                    ++cleanSeqFrames;
+                    if (cleanSeqFrames >= 8 && span >= static_cast<int32_t>(kPeerSeqEntries)) {
+                        refuted = false;
+                        clearEvidence();
+                    }
+                }
             }
         }
         // Assuming offset zero makes the schedule usable, not calibrated. Keep collecting
@@ -304,12 +333,16 @@ inline uint64_t peerPauseLimitUs(const PeerScheduleView &peer, uint8_t chan, uin
 // Allow send-gate holds up to one full peer cycle before forced resume (clamped at 1.5s).
 inline uint64_t sendGateHoldLimitUs(const PeerScheduleView &peer, uint8_t chan,
     uint8_t homeChan = 0, uint64_t nowUs = 0) {
-    if (!validSchedule(peer) || !chan || countChannelEntries(peer, chan) == 0)
+    if (!validSchedule(peer) || !chan)
         return kPeerPauseCeilingUs;
     const uint64_t cycleUs = static_cast<uint64_t>(peer.slotUs) * kPeerSeqEntries + kPeerResumeLateUs + 2000;
     const uint64_t limit = cycleUs > kGateHoldMaxUs ? kGateHoldMaxUs : cycleUs;
     if (cycleUs < kPeerPauseCeilingUs)
         return kPeerPauseCeilingUs;
+    // Peer has a live schedule with zero slots on chan yet (e.g. ch 149 peer awaiting
+    // ch 6 handoff to ch 44): hold one full peer cycle instead of dumping QUIC retries at 450 ms.
+    if (countChannelEntries(peer, chan) == 0)
+        return limit;
     /*
      * A 5 GHz home link is the data channel. When the peer's 16-slot plan also
      * visits the 2.4 GHz discovery channel, shorten the hold only if the peer
@@ -401,7 +434,8 @@ inline bool evaluatePeerPause(const PeerScheduleView &peer, uint8_t chan, uint64
 // Unicast send gate combining channel availability (Away + early/late margins)
 // and idle-schedule active AW gating (Doze).
 inline SendGateResult evaluateSendGate(const PeerScheduleView &peer, uint8_t chan,
-    uint64_t nowUs, uint64_t endUs, uint64_t guardUs, bool shortFrame) {
+    uint64_t nowUs, uint64_t endUs, uint64_t guardUs, bool shortFrame,
+    uint64_t tailDrainUs = 0) {
     if (nowUs >= endUs || endUs - nowUs < guardUs)
         return { SendGateReason::Away, endUs };
     if (!validSchedule(peer) || !chan)
@@ -413,18 +447,22 @@ inline SendGateResult evaluateSendGate(const PeerScheduleView &peer, uint8_t cha
         const int64_t k = slotIndexAt(peer, us);
         return static_cast<uint64_t>(ref + (k + 1) * slotUs);
     };
-    const auto runEnd = [&](uint64_t from, uint64_t *rawEndOut) -> uint64_t {
+    const auto runEnd = [&](uint64_t from, uint64_t *rawEndOut, bool *peerLeavesOut) -> uint64_t {
         for (unsigned i = 0; i < kPeerSeqEntries && from < endUs; ++i) {
             const uint64_t boundary = boundaryAfter(from);
             if (peerChannelAt(peer, boundary) != chan) {
                 if (rawEndOut)
                     *rawEndOut = boundary;
+                if (peerLeavesOut)
+                    *peerLeavesOut = true;
                 return boundary < endUs ? boundary : endUs;
             }
             from = boundary;
         }
         if (rawEndOut)
             *rawEndOut = endUs;
+        if (peerLeavesOut)
+            *peerLeavesOut = false;
         return endUs;
     };
     const auto runStart = [&](uint64_t from) -> uint64_t {
@@ -452,13 +490,17 @@ inline SendGateResult evaluateSendGate(const PeerScheduleView &peer, uint8_t cha
         if (peerChannelAt(peer, candidate) == chan) {
             const uint64_t rs = runStart(candidate);
             uint64_t rawRe = endUs;
-            const uint64_t re = runEnd(candidate, &rawRe);
-            const bool peerLeavesBeforeEnd = rawRe < endUs;
-            const uint64_t tailMargin = (peerLeavesBeforeEnd && kPeerPauseEarlyUs > guardUs) ? kPeerPauseEarlyUs : guardUs;
+            bool peerLeaves = false;
+            const uint64_t re = runEnd(candidate, &rawRe, &peerLeaves);
+            uint64_t earlyLeave = tailDrainUs > kPeerPauseEarlyUs ? tailDrainUs : kPeerPauseEarlyUs;
+            if (guardUs > earlyLeave)
+                earlyLeave = guardUs;
             const uint64_t earliestInRun = rs + minLeadUs;
             const uint64_t at = candidate > earliestInRun ? candidate : earliestInRun;
+            const bool fitsOwnWindow = at + guardUs <= re;
+            const bool fitsBeforePeerLeaves = !peerLeaves || (rawRe > earlyLeave && at <= rawRe - earlyLeave);
 
-            if (at + tailMargin <= re) {
+            if (fitsOwnWindow && fitsBeforePeerLeaves) {
                 if (dozing && awUs) {
                     const int64_t curSlot = slotIndexAt(peer, at);
                     const uint64_t curSlotStart = static_cast<uint64_t>(ref + curSlot * slotUs);

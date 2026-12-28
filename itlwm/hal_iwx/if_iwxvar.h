@@ -1172,6 +1172,9 @@ struct iwx_softc {
 	bool sc_listener_go;
 	bool sc_listener_ibss;
 	bool sc_listener_ibss_linked_failed;
+	bool sc_listener_vsta;
+	bool sc_listener_vsta_assoc;
+	bool sc_listener_vsta_failed;
 	bool sc_listener_phy_owned;
 	uint8_t sc_awdl_discovery_stage, sc_awdl_discovery_phy;
 	uint8_t sc_awdl_discovery_context;
@@ -1247,11 +1250,17 @@ struct iwx_softc {
 	int sc_awdl_peer_mgmt_qid;  /* management/action frames, TID 15 */
 	int sc_awdl_listener_data_qid; /* group data, listener STA TID 0 */
 	int sc_awdl_mcast_qid; /* group data, multicast STA TID 0 */
+	int sc_awdl_vsta_qid; /* virtual BSS_STA placeholder AP queue (STA 9, TID 15) */
 	int sc_awdl_peer_error;
 	bool sc_awdl_peer_paused;
 	struct iwx_awdl_secondary_peer sc_awdl_secondary[2];
 	uint8_t sc_awdl_peer_added;
 	uint8_t sc_awdl_peer_busy;
+	bool sc_awdl_peer_recycle;
+	bool sc_awdl_peer_evicted;
+	uint32_t sc_awdl_peer_consec_fail;
+	uint32_t sc_awdl_peer_recycles;
+	uint64_t sc_awdl_peer_recycle_us;
 	uint8_t sc_awdl_peer_tlc_configured;
 	bool sc_awdl_peer_rate_ready;
 	bool sc_awdl_peer_llw_rate_ready;
@@ -1260,6 +1269,14 @@ struct iwx_softc {
 	uint64_t sc_awdl_peer_rate_retry_us;
 	uint16_t sc_awdl_peer_tx_seq;
 	uint16_t sc_awdl_peer_llw_tx_seq;
+	uint16_t sc_awdl_peer_tx_seq_start;
+	uint16_t sc_awdl_peer_llw_tx_seq_start;
+	uint16_t sc_awdl_next_tx_seq;
+	uint16_t sc_awdl_next_llw_tx_seq;
+	uint8_t sc_awdl_delba_pending;
+	uint8_t sc_awdl_delba_tid_mask;
+	uint8_t sc_awdl_delba_peer[IEEE80211_ADDR_LEN];
+	uint32_t sc_awdl_delba_sent;
 	uint8_t sc_awdl_ba_pending;
 	uint8_t sc_awdl_ba_tid;
 	uint8_t sc_awdl_ba_start;
