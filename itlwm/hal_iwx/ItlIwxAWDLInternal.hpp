@@ -4,6 +4,7 @@
 #include "ItlIwx.hpp"
 
 constexpr unsigned kAwdlAmsduMaxMpdu = 3839;
+constexpr unsigned kAwdlAmsduBufMax = 7935;
 constexpr uint8_t kIWXStationDisableTxCmd = 0x0d;
 
 #define DEVNAME(_s)    ((_s)->sc_dev.dv_xname)

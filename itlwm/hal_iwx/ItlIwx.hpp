@@ -540,8 +540,10 @@ public:
     static int    iwx_awdl_crypto(struct ieee80211com *, mbuf_t *, int);
     static int    iwx_awdl_set_encryption(struct ieee80211com *, uint32_t);
     static int    iwx_awdl_set_low_latency(struct ieee80211com *, int);
+    static void   iwx_awdl_tune_apply(struct ieee80211com *);
     void   iwx_awdl_clear_keys(struct iwx_softc *);
     int    iwx_awdl_update_low_latency(struct iwx_softc *);
+    static unsigned iwx_awdl_peer_tx_cap(struct iwx_softc *);
     int    iwx_awdl_tx_frame(struct iwx_softc *, const uint8_t *, size_t, int, uint8_t);
     int    iwx_awdl_configure_tlc(struct iwx_softc *, uint32_t, uint8_t, uint8_t,
                const struct ieee80211_ie_htcap *, const struct ieee80211_ie_vhtcap *, uint16_t maxMpduLen = 0,
@@ -601,6 +603,7 @@ public:
     static int iwx_awdl_rx_ba(struct ieee80211com *, const uint8_t *, uint8_t, uint16_t, uint16_t, int, const uint8_t *, uint8_t);
     int iwx_awdl_ba_apply(struct iwx_softc *, uint8_t, uint8_t, uint16_t, uint16_t, int, uint8_t = 0);
     void iwx_awdl_ba_reply(struct iwx_softc *);
+    int  iwx_awdl_send_delba(struct iwx_softc *, const uint8_t *, uint8_t);
     static bool iwx_awdl_service_ba(struct ieee80211com *);
     void iwx_legacy_tx_ba_step(struct iwx_softc *, struct iwx_legacy_peer &);
     void iwx_legacy_tx_ba_rx(struct iwx_softc *, struct iwx_legacy_peer &, const struct ieee80211_frame *, size_t, uint8_t);

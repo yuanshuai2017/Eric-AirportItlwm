@@ -239,6 +239,10 @@ private:
         uint64_t marginOverrideUs = 0) const;
     void kickDataTx(uint64_t now, const uint8_t *destination, size_t minLen = 0,
                     bool lowLatency = false);
+    bool drainDataNow(uint64_t now);
+    bool peerBulkTxActive(const uint8_t *address, uint64_t now) const;
+    uint64_t dataFrameGateMarginUs(const uint8_t *destination, size_t length, bool lowLatency,
+                                   unsigned queueCount, uint64_t now) const;
     const PeerSchedule *preferredPeerSchedule(uint64_t now) const;
     void updatePeerChannels(ieee80211com *ic, uint64_t now) const;
     void scheduleAlignedListen(uint64_t afterUs, uint64_t requestAfterUs = 0);
@@ -279,8 +283,21 @@ private:
     void notePeerCacheData(const uint8_t *address, uint64_t now);
     void notePeerDataRx(const uint8_t *address, uint64_t now, uint8_t channel = 0);
     void notePeerDataTx(const uint8_t *address, uint64_t now);
+    void onAwdlTxUcResult(const uint8_t *peer, uint8_t chan, uint16_t frameLen, bool acked);
     void requestNativePeerCache(uint64_t now);
     void publishCoexGateState();
+    struct ShortTxRetry {
+        uint8_t peer[IEEE80211_ADDR_LEN];
+        uint16_t length;
+        uint8_t channel;
+        uint8_t defers;
+        uint64_t dueUs;
+        bool armed;
+        bool pending;
+    };
+    ShortTxRetry fShortTxRetry;
+    uint64_t fShortTxRetries;
+    uint64_t fLastPubCoexPreemptHolds;
     uint32_t fEncryptionType;
     uint64_t fDataTxAmsdu;
     uint64_t fDataTxNotCommon;      // data held: peer not on our channel now
@@ -326,6 +343,7 @@ private:
         bool cacheConfirmed;
         uint8_t observedChannel;
         uint8_t lastDataRxChan;
+        uint16_t bulkTxCount;
         // Which of the 16 entries is current, learned from this peer's own frames.
         ItlAWDL::PeerCalibration calib;
     };
@@ -451,6 +469,7 @@ public:
     uint64_t fDataTx;
     uint64_t fDataTxDeferred;
     uint64_t fDataTxErr;
+    uint64_t fDataTxTimedOut;
     uint64_t fGroupInitial;
     uint64_t fGroupRepeated;
     uint64_t fGroupRepeatQueued;
@@ -466,8 +485,10 @@ private:
     IOTimerEventSource *fTxTimer;
     uint8_t fTxChan;
     uint64_t fTxEndUs, fTxDataUs, fTxPollUs, fPeerPauseUs, fTxBackoffUntilUs;
+    uint64_t fLastBulkTxUs = 0;
     uint8_t fTxPending;              // Pending data and BA events
     bool fTxPeriodicSync = false;
+    bool fInFlushData = false;
     uint64_t fNextPsfUs = 0, fPsfRetryUs = 0;
     int64_t fNextMiSlotK = 0;
     uint32_t fTxMIOffsetUs;

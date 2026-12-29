@@ -40,7 +40,7 @@ private:
         PageSize = 4096,
         PagesPerBlock = 256,
         BlockSize = PageSize * PagesPerBlock,
-        MaxBlockCount = 64,
+        MaxBlockCount = 80,
         Occupied = 0xffff
     };
 

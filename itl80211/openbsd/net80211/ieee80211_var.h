@@ -692,6 +692,13 @@ struct ieee80211com {
     uint32_t        ic_awdl_roc_rx_home;     /* on the station channel */
     uint32_t        ic_awdl_roc_rx_other;
     uint8_t         ic_awdl_roc_rx_last_chan;
+    /* Live STA home-channel MCC preemption & beacon phase tracking (host uptime us). */
+    uint64_t        ic_awdl_home_last_rx_us;
+    uint64_t        ic_awdl_home_beacon_us;
+    uint64_t        ic_awdl_target_last_act_us;
+    uint64_t        ic_awdl_last_tx_fail_us;
+    uint32_t        ic_awdl_home_beacon_intval_us;
+    uint32_t        ic_awdl_coex_preempt_holds;
     /*
      * Send a complete AWDL frame on chan during an active listen dwell.
      * EAGAIN means TX is unavailable. EINPROGRESS defers unicast data
@@ -774,11 +781,33 @@ struct ieee80211com {
     uint8_t         ic_awdl_peer_social_map; /* TLV 12 of the selected peer, zero if unknown */
     bool            ic_awdl_peer_needs_6; /* directed data, peer visits 6 but not 44 */
     void            (*ic_awdl_tx_reclaim)(struct ieee80211com *);
+    void            (*ic_awdl_tx_uc_result)(struct ieee80211com *, const uint8_t *peer,
+                        uint8_t chan, uint16_t frameLen, bool acked);
     int             (*ic_awdl_tx_ready)(struct ieee80211com *, uint8_t);
     int             (*ic_awdl_ba_tx_ready)(struct ieee80211com *, const uint8_t *, uint8_t);
     bool            (*ic_awdl_service_ba)(struct ieee80211com *);
     uint8_t         ic_awdl_listener_chan;  /* standing listener's channel, 0 = none */
     uint8_t         ic_awdl_listener_width; /* standing listener's IEEE80211_CHAN_WIDTH_* */
+    uint8_t         ic_awdl_listener_vsta_offhome; /* cross-channel virtual BSS_STA owning phy */
+    uint8_t         ic_awdl_tune_vsta_nobreak_set;
+    uint8_t         ic_awdl_tune_coex_tail_set;
+    uint8_t         ic_awdl_tune_preempt_boost_set;
+    uint8_t         ic_awdl_tune_amsdu_set;
+    uint8_t         ic_awdl_tune_txcap_set;
+    uint8_t         ic_awdl_tune_same_txcap_set;
+    uint8_t         ic_awdl_tune_preempt_boost_off;
+    uint32_t        ic_awdl_tune_vsta_nobreak;
+    uint32_t        ic_awdl_tune_coex_tail_tu;
+    uint32_t        ic_awdl_tune_amsdu_max;
+    uint32_t        ic_awdl_tune_coex_txcap;
+    uint32_t        ic_awdl_tune_same_txcap;
+    uint32_t        ic_awdl_tune_tlc_mpdu;
+    uint8_t         ic_awdl_tune_keep_sta_mac_set;
+    uint8_t         ic_awdl_tune_keep_sta_mac;
+    uint8_t         ic_awdl_tune_he_mode;
+    uint32_t        ic_awdl_tune_post_deauth_fix;
+    uint32_t        ic_awdl_tune_action;
+    void            (*ic_awdl_tune_apply)(struct ieee80211com *);
     uint16_t        ic_awdl_listener_dwell_limit_tu; /* firmware session limit */
     uint8_t         ic_awdl_listener_rx_chan; /* separate AWDL discovery channel */
     uint8_t         ic_awdl_listener_tx_chan; /* management TX on the separate channel */

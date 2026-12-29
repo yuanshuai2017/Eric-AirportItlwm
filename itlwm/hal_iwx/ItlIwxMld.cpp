@@ -1875,8 +1875,11 @@ iwx_mld_mac_ctxt_cmd(struct iwx_softc *sc, struct iwx_node *in,
 
     if (action == IWX_FW_CTXT_ACTION_REMOVE) {
         err = iwx_mld_send_mac_cfg(sc, &cmd);
-        if (!err)
+        if (!err) {
             sc->sc_mld_mac_associated = 0;
+            memset(sc->sc_mld_mac_addr, 0, sizeof(sc->sc_mld_mac_addr));
+            sc->sc_mld_mac_rm_count++;
+        }
         return err;
     }
 
@@ -1899,7 +1902,7 @@ iwx_mld_mac_ctxt_cmd(struct iwx_softc *sc, struct iwx_node *in,
                 cmd.eht_support = htole32(1);
         }
     }
-    cmd.client.assoc_id = htole16(IEEE80211_AID(ni->ni_associd));
+    cmd.client.assoc_id = assoc ? htole16(IEEE80211_AID(ni->ni_associd)) : 0;
     if (assoc && ic->ic_wcl_peer_is_mlo && ni->ni_mld_valid) {
         uint16_t timeout = (ni->ni_mld_eml_capa &
             IEEE80211_EML_CAP_TRANSITION_TIMEOUT) >>
@@ -1938,6 +1941,10 @@ iwx_mld_mac_ctxt_cmd(struct iwx_softc *sc, struct iwx_node *in,
     err = iwx_mld_send_mac_cfg(sc, &cmd);
     if (!err) {
         sc->sc_mld_mac_associated = cmd.client.is_assoc;
+        if (action == IWX_FW_CTXT_ACTION_ADD) {
+            IEEE80211_ADDR_COPY(sc->sc_mld_mac_addr, ic->ic_myaddr);
+            sc->sc_mld_mac_add_count++;
+        }
 #if defined(AIRPORT_WCL) && defined(DEBUG)
         XYLog("IWX station address gen=%d action=%u assoc=%d local=%s\n",
             sc->sc_generation, action, assoc, ether_sprintf(cmd.local_mld_addr));
@@ -2478,6 +2485,14 @@ iwx_mld_rm_sta_cmd(struct iwx_softc *sc, struct iwx_node *in)
     return 0;
 }
 
+static bool
+iwx_mld_keep_sta_mac(const struct iwx_softc *sc)
+{
+    const auto &ic = sc->sc_ic;
+    return !__atomic_load_n(&ic.ic_awdl_tune_keep_sta_mac_set, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&ic.ic_awdl_tune_keep_sta_mac, __ATOMIC_ACQUIRE) != 0;
+}
+
 int ItlIwx::
 iwx_mld_auth(struct iwx_softc *sc)
 {
@@ -2487,13 +2502,14 @@ iwx_mld_auth(struct iwx_softc *sc)
     int generation = sc->sc_generation;
     uint32_t duration;
     int link_version = iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP, IWX_MLD_LINK_CONFIG_CMD);
+    const bool keepMac = iwx_mld_keep_sta_mac(sc);
 
     if (ic->ic_opmode != IEEE80211_M_STA ||
         (link_version != 1 && link_version != 2 && link_version != 8 &&
             link_version != IWX_FW_CMD_VER_UNKNOWN) ||
         !isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD))
         return ENOTSUP;
-    if (sc->sc_mld_phy_active || (sc->sc_flags & IWX_FLAG_MAC_ACTIVE))
+    if (sc->sc_mld_phy_active || (!keepMac && (sc->sc_flags & IWX_FLAG_MAC_ACTIVE)))
         return EBUSY;
 
 #ifdef AIRPORT_WCL
@@ -2545,14 +2561,39 @@ iwx_mld_auth(struct iwx_softc *sc)
     if (err)
         return err;
     sc->sc_mld_phy_active |= 1U;
-    err = iwx_mld_mac_ctxt_cmd(sc, in, IWX_FW_CTXT_ACTION_ADD, 0);
-    if (err)
-        goto fail;
-    sc->sc_flags |= IWX_FLAG_MAC_ACTIVE;
-    /* The BSS is known now, as when iwlmld handles BSS_CHANGED_BSSID. */
-    err = iwx_mld_mac_ctxt_cmd(sc, in, IWX_FW_CTXT_ACTION_MODIFY, 0);
-    if (err)
-        goto fail;
+    {
+        bool reusedMac = false;
+        if (sc->sc_flags & IWX_FLAG_MAC_ACTIVE) {
+            if (!keepMac || !IEEE80211_ADDR_EQ(sc->sc_mld_mac_addr, ic->ic_myaddr)) {
+                err = iwx_mld_mac_ctxt_cmd(sc, in, IWX_FW_CTXT_ACTION_REMOVE, 0);
+                if (err)
+                    goto fail;
+                sc->sc_flags &= ~IWX_FLAG_MAC_ACTIVE;
+            } else {
+                reusedMac = true;
+            }
+        }
+        if (!(sc->sc_flags & IWX_FLAG_MAC_ACTIVE)) {
+            err = iwx_mld_mac_ctxt_cmd(sc, in, IWX_FW_CTXT_ACTION_ADD, 0);
+            if (err)
+                goto fail;
+            sc->sc_flags |= IWX_FLAG_MAC_ACTIVE;
+        }
+        /* The BSS is known now, as when iwlmld handles BSS_CHANGED_BSSID. */
+        err = iwx_mld_mac_ctxt_cmd(sc, in, IWX_FW_CTXT_ACTION_MODIFY, 0);
+        if (err && reusedMac && generation == sc->sc_generation) {
+            if (iwx_mld_mac_ctxt_cmd(sc, in, IWX_FW_CTXT_ACTION_REMOVE, 0) == 0) {
+                sc->sc_flags &= ~IWX_FLAG_MAC_ACTIVE;
+                err = iwx_mld_mac_ctxt_cmd(sc, in, IWX_FW_CTXT_ACTION_ADD, 0);
+                if (!err) {
+                    sc->sc_flags |= IWX_FLAG_MAC_ACTIVE;
+                    err = iwx_mld_mac_ctxt_cmd(sc, in, IWX_FW_CTXT_ACTION_MODIFY, 0);
+                }
+            }
+        }
+        if (err)
+            goto fail;
+    }
     err = iwx_mld_add_sta_cmd(sc, in, 0);
     if (err)
         goto fail;
@@ -2777,7 +2818,12 @@ iwx_mld_deauth(struct iwx_softc *sc)
         return err;
     if (generation != sc->sc_generation)
         return ENXIO;
-    if (sc->sc_flags & IWX_FLAG_MAC_ACTIVE) {
+    sc->sc_mld_deauth_count++;
+    // Match upstream Linux iwlmld: keep MAC 0 (BSS_STA) alive across deauth/roam
+    // instead of sending MAC_CONFIG_CMD(REMOVE) on every Wi-Fi switch.
+    const bool keepMac = iwx_mld_keep_sta_mac(sc) &&
+        !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL));
+    if ((sc->sc_flags & IWX_FLAG_MAC_ACTIVE) && !keepMac) {
         err = iwx_mld_mac_ctxt_cmd(sc, in, IWX_FW_CTXT_ACTION_REMOVE, 0);
         if (err) {
             iwx_mld_log_failure(sc, "deauth", "mac-remove", err,
@@ -2821,6 +2867,23 @@ iwx_mld_deauth(struct iwx_softc *sc)
 #ifdef AIRPORT_WCL
     ieee80211_mld_clear_links(&sc->sc_ic);
 #endif
+    if (sc->sc_pcitag) {
+        char ds[144];
+        snprintf(ds, sizeof(ds), "gen=%d deauth=%u mac_active=%d mac_add=%u mac_rm=%u keep=%d",
+            sc->sc_generation, sc->sc_mld_deauth_count,
+            (sc->sc_flags & IWX_FLAG_MAC_ACTIVE) ? 1 : 0,
+            sc->sc_mld_mac_add_count, sc->sc_mld_mac_rm_count, keepMac ? 1 : 0);
+        sc->sc_pcitag->setProperty("AWDLDeauthState", ds);
+    }
+    const uint32_t postFix = __atomic_load_n(&sc->sc_ic.ic_awdl_tune_post_deauth_fix, __ATOMIC_ACQUIRE);
+    if ((postFix & 0x03U) && generation == sc->sc_generation &&
+        !(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL))) {
+        (void)iwx_send_tx_ant_cfg(sc, iwx_fw_valid_tx_ant(sc));
+        if (generation == sc->sc_generation)
+            (void)iwx_power_update_device(sc);
+        if ((postFix & 0x02U) && generation == sc->sc_generation)
+            (void)iwx_send_bt_init_conf(sc);
+    }
     return 0;
 }
 
