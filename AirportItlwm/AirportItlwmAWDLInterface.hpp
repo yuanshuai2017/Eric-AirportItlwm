@@ -451,6 +451,8 @@ public:
     enum { kNdPeers = 8 };
     NdPeer fNdPeers[kNdPeers];
     void clearNeighborSeeds();
+    void seedNeighborAddress(const uint8_t *peerMac, const uint8_t *peerLL, bool force = false);
+    void seedNeighborMac(const uint8_t *peerMac, bool force = false);
     void seedNeighbor(mbuf_t m);
     void recordRxIp(mbuf_t m);
     void publishDataState();

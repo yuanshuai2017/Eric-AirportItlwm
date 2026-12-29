@@ -203,7 +203,7 @@ static bool awDataAllowed();
 static uint64_t hostUs();
 static bool awdlDataTransient(int error);
 static uint8_t sShortTxRetryFrame[320]; // work loop only
-static const uint64_t kNdSeedIntervalUs = 10 * 1000000ULL;
+static const uint64_t kNdSeedIntervalUs = 3 * 1000000ULL;
 
 #pragma mark - llw0 BSD interface
 
@@ -335,19 +335,16 @@ clearNeighborSeeds()
  * Ethernet header.
  */
 void AirportItlwmAWDLInterface::
-seedNeighbor(mbuf_t m)
+seedNeighborAddress(const uint8_t *peerMac, const uint8_t *peerLL, bool force)
 {
+    if (!awDataAllowed() || !dataPlaneActive())
+        return;
     ifnet_t ifp = getBSDInterface();
-    uint8_t head[14 + 40 + 1];
-    if (!ifp || mbuf_pkthdr_len(m) < sizeof(head) || mbuf_copydata(m, 0, sizeof(head), head))
-        return;
-    if (head[12] != 0x86 || head[13] != 0xdd)
-        return;
-    const uint8_t *peerMac = head + 6, *ip6 = head + 14;
-    const uint8_t *peerLL = ip6 + 8;
-    // Neighbour discovery of the peer itself, or a source that is not link-local, teaches nothing.
-    if (IEEE80211_IS_MULTICAST(peerMac) || peerLL[0] != 0xfe || (peerLL[1] & 0xc0) != 0x80 ||
-        (ip6[6] == 58 && head[14 + 40] >= 133 && head[14 + 40] <= 137))
+    static const uint8_t kZeroMac[6] = {};
+    if (!ifp || !peerMac || !peerLL || IEEE80211_IS_MULTICAST(peerMac) ||
+        !memcmp(peerMac, kZeroMac, sizeof(kZeroMac)) ||
+        IEEE80211_ADDR_EQ(peerMac, &fMac) ||
+        peerLL[0] != 0xfe || (peerLL[1] & 0xc0) != 0x80)
         return;
 
     const uint64_t now = hostUs();
@@ -361,7 +358,7 @@ seedNeighbor(mbuf_t m)
         if (fNdPeers[i].us < oldest->us)
             oldest = &fNdPeers[i];
     }
-    if (slot && now - slot->us < kNdSeedIntervalUs) {
+    if (!force && slot && now >= slot->us && now - slot->us < kNdSeedIntervalUs) {
         this->fNdSeedSkipped++;
         return;
     }
@@ -439,6 +436,35 @@ seedNeighbor(mbuf_t m)
     fDataPlane->deliverRx(pkt);
     mbuf_freem(pkt);
     this->publishDataState();
+}
+
+void AirportItlwmAWDLInterface::
+seedNeighborMac(const uint8_t *peerMac, bool force)
+{
+    if (!peerMac)
+        return;
+    const uint8_t peerLL[16] = {
+        0xfe, 0x80, 0, 0, 0, 0, 0, 0,
+        static_cast<uint8_t>(peerMac[0] ^ 0x02), peerMac[1], peerMac[2],
+        0xff, 0xfe, peerMac[3], peerMac[4], peerMac[5]
+    };
+    seedNeighborAddress(peerMac, peerLL, force);
+}
+
+void AirportItlwmAWDLInterface::
+seedNeighbor(mbuf_t m)
+{
+    uint8_t head[14 + 40 + 1];
+    if (mbuf_pkthdr_len(m) < sizeof(head) || mbuf_copydata(m, 0, sizeof(head), head))
+        return;
+    if (head[12] != 0x86 || head[13] != 0xdd)
+        return;
+    const uint8_t *peerMac = head + 6, *ip6 = head + 14;
+    const uint8_t *peerLL = ip6 + 8;
+    // Neighbour discovery of the peer itself, or a source that is not link-local, teaches nothing.
+    if (ip6[6] == 58 && head[14 + 40] >= 133 && head[14 + 40] <= 137)
+        return;
+    seedNeighborAddress(peerMac, peerLL, false);
 }
 
 // What arrives on awdl0, as the stack sees it: the last frames, with the IPv6 header and the TCP flags or the ICMPv6
@@ -3021,9 +3047,14 @@ trackPeer(const uint8_t *af, size_t len, const uint8_t *src, uint64_t rxUs, unsi
     }
     const bool hadPreferred = preferredPeerSchedule(now) != nullptr;
     const bool hadReference = peerScheduleFresh(fPeers[fListenPeer], now);
+    const bool wasFresh = known && peerScheduleFresh(old, now);
     IEEE80211_ADDR_COPY(&peer.mac, src);
     peer.seenUs = rxUs;
     fPeers[index] = peer;
+    // Proactively seed the peer's EUI-64 link-local /128 host route on awdl0 (IFEF_IPV6_ND6ALT)
+    // from AWDL action frames so outbound AirDrop never stalls with "No network route" after
+    // wifip2pd ages out an idle peer before any inbound IPv6 data frame arrives.
+    seedNeighborMac(src, !wasFresh);
     uint8_t slots[3];
     ItlAWDL::peerSocialSlots(peer.channels, slots);
     fPeerMix.note(src, slots[1] ? 44 : slots[0] ? 149 : 0, now, kPeerStaleUs);
@@ -7301,6 +7332,13 @@ setAWDL_PEER_TRAFFIC_REGISTRATION(apple80211_awdl_peer_traffic_registration *d)
             that->setProperty("AWDLSidecarActive", registration->active != 0);
         else
             that->setProperty("AWDLRtgActive", registration->active != 0);
+        if (registration->active != 0) {
+            const uint64_t now = hostUs();
+            for (const auto &p : that->fPeers) {
+                if (p.seenUs && that->peerScheduleFresh(p, now))
+                    that->seedNeighborMac(p.mac.octet, true);
+            }
+        }
         return kIOReturnSuccess;
     }, this, d, &serviceBit);
 }
