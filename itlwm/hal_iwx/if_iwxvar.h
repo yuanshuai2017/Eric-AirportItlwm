@@ -1024,6 +1024,9 @@ struct iwx_softc {
 	uint16_t sc_scan_next_channel;
 	uint8_t sc_scan_batch;
 	uint64_t sc_awdl_scan_resume_us;
+	uint64_t sc_awdl_scan_allow_5g_pair_us;
+	uint64_t sc_boot_ready_us;
+	uint8_t sc_in_endscan;
 	uint8_t sc_scan_active;
 	uint8_t sc_scan_batch_pending;
 	uint16_t sc_scan_batch_channels;

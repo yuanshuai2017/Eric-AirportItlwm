@@ -63,6 +63,44 @@ uint8_t iwx_awdl_go_home_channel(struct iwx_softc *);
 int iwx_awdl_dump(struct ieee80211com *, char *, size_t);
 int iwx_awdl_tx_ready(struct ieee80211com *, uint8_t);
 bool iwx_awdl_transfer_active(const struct iwx_softc *, uint64_t);
+bool iwx_awdl_offline_scan_deferred(const struct iwx_softc *, uint64_t);
 void iwx_awdl_sync_sta_data_pause(struct iwx_softc *, uint64_t);
+
+#ifdef AIRPORT_WCL
+inline bool iwx_awdl_wildcard_scan(const struct ieee80211com *ic)
+{
+    if (ic->ic_wcl_scan_ssid_length)
+        return false;
+    if (!ic->ic_wcl_scan_restricted)
+        return true;
+    unsigned channels = 0;
+    for (unsigned i = 0; i < sizeof(ic->ic_wcl_scan_channels); ++i) {
+        channels += __builtin_popcount(ic->ic_wcl_scan_channels[i]);
+        channels += __builtin_popcount(ic->ic_wcl_scan_channels6GHz[i]);
+        if (channels > 1)
+            return true;
+    }
+    return false;
+}
+
+inline bool iwx_wcl_scan_is_2g_only(const struct ieee80211com *ic)
+{
+    if (!ic->ic_wcl_scan_restricted)
+        return false;
+    for (unsigned i = 0; i < sizeof(ic->ic_wcl_scan_channels6GHz); ++i) {
+        if (ic->ic_wcl_scan_channels6GHz[i])
+            return false;
+    }
+    bool has2g = false;
+    for (unsigned ch = 1; ch <= IEEE80211_CHAN_MAX; ++ch) {
+        if (!isset(ic->ic_wcl_scan_channels, ch))
+            continue;
+        if (ch > 14)
+            return false;
+        has2g = true;
+    }
+    return has2g;
+}
+#endif
 
 #endif

@@ -134,24 +134,6 @@
 
 #include "ItlIwxAWDLInternal.hpp"
 
-#ifdef AIRPORT_WCL
-static bool iwx_awdl_wildcard_scan(const struct ieee80211com *ic)
-{
-    if (ic->ic_wcl_scan_ssid_length)
-        return false;
-    if (!ic->ic_wcl_scan_restricted)
-        return true;
-    unsigned channels = 0;
-    for (unsigned i = 0; i < sizeof(ic->ic_wcl_scan_channels); ++i) {
-        channels += __builtin_popcount(ic->ic_wcl_scan_channels[i]);
-        channels += __builtin_popcount(ic->ic_wcl_scan_channels6GHz[i]);
-        if (channels > 1)
-            return true;
-    }
-    return false;
-}
-#endif
-
 static bool iwx_valid_mcc(const char *mcc);
 static bool iwx_resolved_mcc(const char *mcc);
 static void iwx_setkey_queue_reset(struct iwx_softc *sc);
@@ -15566,11 +15548,13 @@ iwx_newstate_task(void *psc)
 #ifdef AIRPORT_WCL
             {
                 const uint64_t scanNow = iwx_uptime_us();
-                const bool transferHold = !ic->ic_wcl_join_requested &&
+                const bool wildcardOk = !ic->ic_wcl_scan_requested || iwx_awdl_wildcard_scan(ic);
+                const bool transferHold = !ic->ic_wcl_join_requested && wildcardOk &&
                     iwx_awdl_transfer_active(sc, scanNow);
                 const auto resume = __atomic_load_n(&sc->sc_awdl_scan_resume_us, __ATOMIC_RELAXED);
-                const bool discoveryHold = ic->ic_awdl_want_data && scanNow < resume &&
-                    (!ic->ic_wcl_scan_requested || ic->ic_awdl_peer_cycle_tu);
+                const bool awdlWant = ic->ic_awdl_want_data || ic->ic_awdl_tx_pending ||
+                    sc->sc_awdl_low_latency;
+                const bool discoveryHold = awdlWant && scanNow < resume && wildcardOk;
                 if (ostate == IEEE80211_S_SCAN && !ic->ic_wcl_join_requested &&
                     (transferHold || discoveryHold)) {
                     if (transferHold && !discoveryHold)
@@ -15581,7 +15565,7 @@ iwx_newstate_task(void *psc)
                     return;
                 }
                 __atomic_store_n(&sc->sc_awdl_scan_resume_us, 0, __ATOMIC_RELAXED);
-
+                __atomic_store_n(&sc->sc_awdl_scan_allow_5g_pair_us, 0, __ATOMIC_RELAXED);
             }
 #endif
             {
@@ -15705,21 +15689,34 @@ iwx_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 #ifdef AIRPORT_WCL
     if (nstate != IEEE80211_S_SCAN || ic->ic_wcl_join_requested) {
         __atomic_store_n(&sc->sc_awdl_scan_resume_us, 0, __ATOMIC_RELAXED);
-    } else if (ic->ic_wcl_scan_requested) {
-        // A wildcard request can yield one advertised sequence to a known peer.
-        // The initial hunt alone must not delay a user scan.
-        const uint16_t peerCycle = ic->ic_awdl_peer_cycle_tu;
-        const bool protectPeer = peerCycle && sc->sc_use_mld_api && ic->ic_state == IEEE80211_S_SCAN &&
-            iwx_awdl_standalone_roc(sc) && itlAWDLStandingFlag() && ic->ic_awdl_want_data &&
-            iwx_awdl_wildcard_scan(ic);
-        if (!protectPeer) {
+        __atomic_store_n(&sc->sc_awdl_scan_allow_5g_pair_us, 0, __ATOMIC_RELAXED);
+    } else if (!sc->sc_in_endscan && ic->ic_wcl_scan_requested) {
+        const uint64_t nsNow = iwx_uptime_us();
+        const uint64_t pairUntil = __atomic_load_n(&sc->sc_awdl_scan_allow_5g_pair_us, __ATOMIC_RELAXED);
+        const bool urgentAwdl = ic->ic_awdl_peer_cycle_tu != 0 ||
+            ic->ic_awdl_tx_pending != 0 || sc->sc_awdl_low_latency != 0;
+        const bool allow5gPair = pairUntil && nsNow < pairUntil && !urgentAwdl &&
+            !iwx_wcl_scan_is_2g_only(ic);
+        // Directed/single-channel scans and a paired 5 GHz scan immediately following
+        // a 2.4 GHz scan while AWDL is idle run right away; wildcard background scans
+        // honor the bounded offline AWDL discovery window.
+        const bool protectAwdl = !allow5gPair && sc->sc_use_mld_api &&
+            ic->ic_state == IEEE80211_S_SCAN && iwx_awdl_standalone_roc(sc) &&
+            itlAWDLStandingFlag() && iwx_awdl_wildcard_scan(ic) &&
+            (ic->ic_awdl_want_data || urgentAwdl);
+        if (!protectAwdl) {
             __atomic_store_n(&sc->sc_awdl_scan_resume_us, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&sc->sc_awdl_scan_allow_5g_pair_us, 0, __ATOMIC_RELAXED);
         } else {
-            // A replacement can shorten a cold-search deadline, never extend it.
+            __atomic_store_n(&sc->sc_awdl_scan_allow_5g_pair_us, 0, __ATOMIC_RELAXED);
+            // If no gap is armed yet and a fresh peer is known, protect one peer cycle;
+            // never extend an already-armed gap indefinitely on repeated WCL requests.
             const auto resume = __atomic_load_n(&sc->sc_awdl_scan_resume_us, __ATOMIC_RELAXED);
-            const uint64_t peerEnd = iwx_uptime_us() + peerCycle * IEEE80211_DUR_TU;
-            if (!resume || peerEnd < resume)
+            if (!resume && ic->ic_awdl_peer_cycle_tu) {
+                const uint64_t peerEnd = nsNow +
+                    (uint64_t)ic->ic_awdl_peer_cycle_tu * IEEE80211_DUR_TU;
                 __atomic_store_n(&sc->sc_awdl_scan_resume_us, peerEnd, __ATOMIC_RELAXED);
+            }
         }
     }
 #endif
@@ -16062,6 +16059,18 @@ iwx_endscan(struct iwx_softc *sc, uint8_t status, bool allowContinuation)
         }
     }
 
+    const bool wasWclScan =
+#ifdef AIRPORT_WCL
+        sc->sc_scan_wcl_owned && !sc->sc_scan_wcl_join;
+#else
+        false;
+#endif
+    const bool was2gOnlyWclScan =
+#ifdef AIRPORT_WCL
+        wasWclScan && iwx_wcl_scan_is_2g_only(ic);
+#else
+        false;
+#endif
     bool scan_aborting = sc->sc_flags & IWX_FLAG_SCAN_ABORTING;
     if (sc->sc_scan_active && status != IWX_SCAN_OFFLOAD_COMPLETED)
         scan_aborting = true;
@@ -16080,18 +16089,37 @@ iwx_endscan(struct iwx_softc *sc, uint8_t status, bool allowContinuation)
         return;
     }
 #ifdef AIRPORT_WCL
-    // Between automatic scans a cold listener gets one local sequence to find a peer.
+    // Between disconnected scans, give standalone AWDL a real multi-cycle window
+    // to bring up vsta, drain queued discovery frames, and hear/answer AirDrop peers.
+    // Do not gate on !ic_wcl_scan_requested: finishWCLScan() clears it asynchronously
+    // after ieee80211_end_scan(), whereas ieee80211_next_scan() runs synchronously here.
     const uint16_t cycle = ic->ic_awdl_peer_cycle_tu ?: ic->ic_awdl_local_cycle_tu;
+    const bool awdlWant = ic->ic_awdl_want_data || ic->ic_awdl_tx_pending ||
+        sc->sc_awdl_low_latency;
     if (cycle && iwx_awdl_standalone_roc(sc) && itlAWDLStandingFlag() &&
-        ic->ic_awdl_want_data && !ic->ic_wcl_join_requested &&
-        !ic->ic_wcl_scan_requested) {
-        __atomic_store_n(&sc->sc_awdl_scan_resume_us,
-            iwx_uptime_us() + cycle * IEEE80211_DUR_TU, __ATOMIC_RELAXED);
-        iwx_record_diagnostic(sc, "awdl-scan-gap", __FUNCTION__, __LINE__, 0, 0);
+        awdlWant && !ic->ic_wcl_join_requested) {
+        const uint64_t endNow = iwx_uptime_us();
+        const bool urgentAwdl = ic->ic_awdl_peer_cycle_tu != 0 ||
+            ic->ic_awdl_tx_pending != 0 || sc->sc_awdl_low_latency != 0;
+        const uint64_t minGapUs = urgentAwdl ? 5000000ULL : 4000000ULL;
+        const uint64_t cycleGapUs = (uint64_t)cycle * IEEE80211_DUR_TU;
+        const uint64_t gapUs = MAX(minGapUs, cycleGapUs);
+        __atomic_store_n(&sc->sc_awdl_scan_resume_us, endNow + gapUs, __ATOMIC_RELAXED);
+        __atomic_store_n(&sc->sc_awdl_scan_allow_5g_pair_us,
+            (was2gOnlyWclScan && !urgentAwdl) ? (endNow + 500000ULL) : 0ULL,
+            __ATOMIC_RELAXED);
+        iwx_record_diagnostic(sc, "awdl-scan-gap", __FUNCTION__, __LINE__,
+            urgentAwdl ? 1 : 0, (uint32_t)(gapUs / 1000));
         IC2IFP(ic)->if_timer = 1;
+    } else {
+        __atomic_store_n(&sc->sc_awdl_scan_allow_5g_pair_us, 0ULL, __ATOMIC_RELAXED);
     }
+    sc->sc_in_endscan = 1;
 #endif
     ieee80211_end_scan(&ic->ic_if);
+#ifdef AIRPORT_WCL
+    sc->sc_in_endscan = 0;
+#endif
     if (ic->ic_bmiss_probe == 1)
         ieee80211_beacon_miss(ic);
     if (sc->sc_mcc_request_pending)
@@ -17130,6 +17158,7 @@ iwx_init(struct _ifnet *ifp)
 #endif
     if (sc->sc_mcc_request_pending)
         iwx_add_task(sc, systq, &sc->mcc_task);
+    sc->sc_boot_ready_us = iwx_uptime_us();
     return 0;
 }
 
@@ -17409,6 +17438,8 @@ iwx_stop(struct _ifnet *ifp)
     sc->sc_awdl_uc_tx_attempt_us = 0;
     sc->sc_awdl_last_uc_rx = ic->ic_awdl_rx_uc_data;
     __atomic_store_n(&sc->sc_awdl_scan_resume_us, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&sc->sc_awdl_scan_allow_5g_pair_us, 0, __ATOMIC_RELAXED);
+    sc->sc_in_endscan = 0;
     sc->sc_awdl_discovery_request_us = sc->sc_awdl_discovery_start_us = 0;
     sc->sc_awdl_discovery_duration_tu = sc->sc_awdl_discovery_start_delay_tu = 0;
     sc->sc_listener_stop_pending = false;
@@ -17543,7 +17574,16 @@ iwx_watchdog(struct _ifnet *ifp)
                 if (!resume || iwx_uptime_us() < resume)
                     return kIOReturnSuccess;
                 __atomic_store_n(&sc->sc_awdl_scan_resume_us, 0, __ATOMIC_RELAXED);
-                if (sc->sc_ic.ic_state == IEEE80211_S_SCAN && sc->ns_nstate == IEEE80211_S_SCAN &&
+                __atomic_store_n(&sc->sc_awdl_scan_allow_5g_pair_us, 0, __ATOMIC_RELAXED);
+                const bool wclPending = sc->sc_ic.ic_wcl_scan_requested ||
+                    sc->sc_ic.ic_wcl_join_requested;
+                const bool idleStandaloneAwdl = !wclPending &&
+                    sc->sc_use_mld_api && iwx_awdl_standalone_roc(sc) &&
+                    itlAWDLStandingFlag() &&
+                    (sc->sc_ic.ic_awdl_want_data || sc->sc_ic.ic_awdl_tx_pending ||
+                     sc->sc_awdl_low_latency);
+                if (!idleStandaloneAwdl &&
+                    sc->sc_ic.ic_state == IEEE80211_S_SCAN && sc->ns_nstate == IEEE80211_S_SCAN &&
                     !sc->sc_scan_active &&
                     !(sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN | IWX_FLAG_SCAN_ABORTING |
                                       IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL))) {

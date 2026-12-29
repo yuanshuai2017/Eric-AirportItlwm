@@ -2347,7 +2347,7 @@ maybeListen(uint32_t slotChannel, uint16_t seq)
     if (!associated && !ic->ic_awdl_standalone_roc)
         return;
     if (!ic->ic_awdl_listener_chan &&
-        (ic->ic_wcl_scan_requested || (ic->ic_flags & IEEE80211_F_BGSCAN)))
+        ((associated && ic->ic_wcl_scan_requested) || (ic->ic_flags & IEEE80211_F_BGSCAN)))
         return;
     unsigned home = associated ? ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan) : 0;
     if (unsigned forced = awListenChannelOverride())

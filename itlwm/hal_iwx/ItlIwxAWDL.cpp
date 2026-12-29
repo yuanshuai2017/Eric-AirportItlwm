@@ -276,20 +276,15 @@ static bool iwx_awdl_standing_ready(const struct iwx_softc *sc)
         return false;
     if (iwx_awdl_standalone_roc(sc)) {
         if (sc->sc_use_mld_api) {
-            if (ic.ic_wcl_join_requested || ic.ic_wcl_scan_requested)
+            const uint64_t nowUs = iwx_uptime_us();
+            if (ic.ic_wcl_join_requested ||
+                (ic.ic_wcl_scan_requested && !iwx_awdl_offline_scan_deferred(sc, nowUs)))
                 return false;
             // On MLD/BE200, hold off standalone listener bring-up briefly after
             // each firmware boot so WCL can finish its initial scan and auto-join
             // Wi-Fi without burning a listener create/teardown cycle on Bz/FM.
-            static int s_lastGen = -1;
-            static uint64_t s_genFirstUs = 0;
-            const uint64_t nowUs = iwx_uptime_us();
-            if (__atomic_load_n(&s_lastGen, __ATOMIC_RELAXED) != sc->sc_generation) {
-                __atomic_store_n(&s_lastGen, sc->sc_generation, __ATOMIC_RELAXED);
-                __atomic_store_n(&s_genFirstUs, nowUs, __ATOMIC_RELAXED);
-            }
-            const uint64_t firstUs = __atomic_load_n(&s_genFirstUs, __ATOMIC_RELAXED);
-            if (nowUs >= firstUs && nowUs - firstUs < 15000000ULL)
+            if (sc->sc_boot_ready_us && nowUs >= sc->sc_boot_ready_us &&
+                nowUs - sc->sc_boot_ready_us < 15000000ULL)
                 return false;
         }
         return (!sc->sc_nvm.lar_enabled || sc->sc_mcc_profile_synced) &&
@@ -1046,9 +1041,7 @@ iwx_awdl_listen(struct ieee80211com *ic, uint8_t chan, uint16_t dwell_tu)
 #ifdef AIRPORT_WCL
     if (ic->ic_wcl_scan_requested) {
         const uint64_t gateNow = iwx_uptime_us();
-        const bool discovery = sc->sc_use_mld_api && !sc->sc_scan_active &&
-            iwx_awdl_standalone_roc(sc) && ic->ic_awdl_want_data && ic->ic_awdl_peer_cycle_tu &&
-            gateNow < __atomic_load_n(&sc->sc_awdl_scan_resume_us, __ATOMIC_RELAXED);
+        const bool discovery = iwx_awdl_offline_scan_deferred(sc, gateNow);
         const bool active = iwx_awdl_listener_is_up(sc) &&
             (iwx_awdl_transfer_active(sc, gateNow) ||
              (ic->ic_state == IEEE80211_S_RUN && ic->ic_awdl_tx_pending));
@@ -4882,21 +4875,42 @@ iwx_awdl_transfer_active(const struct iwx_softc *sc, uint64_t nowUs)
         }
     }
     // Offline background scans dismantle the standing link; hold them off while AirDrop
-    // has queued frames or an active unicast handshake even before STA 10 is added.
+    // has an active unicast handshake, recent data, or a registered peer with queued frames,
+    // without letting idle high-duty discovery (fHighDutyChanSeq) starve Wi-Fi scans indefinitely.
     if (sc->sc_use_mld_api && iwx_awdl_standalone_roc(sc) &&
-        (sc->sc_ic.ic_awdl_tx_pending ||
+        ((hasPeer && sc->sc_ic.ic_awdl_tx_pending) ||
+         iwx_awdl_recent_data(sc, nowUs) ||
          (sc->sc_awdl_uc_tx_attempt_us && nowUs >= sc->sc_awdl_uc_tx_attempt_us &&
           nowUs - sc->sc_awdl_uc_tx_attempt_us < 3000000ULL)))
         return true;
     if (!hasPeer)
         return false;
-    // Offline scans dismantle the standing link. Protect the first unicast
-    // exchange before its ACK, without treating retries as STA suspension traffic.
-    if (sc->sc_use_mld_api && sc->sc_ic.ic_awdl_peer_cycle_tu && iwx_awdl_standalone_roc(sc) &&
-        sc->sc_awdl_uc_tx_attempt_us && nowUs >= sc->sc_awdl_uc_tx_attempt_us &&
-        nowUs - sc->sc_awdl_uc_tx_attempt_us < 3000000ULL)
-        return true;
     return iwx_awdl_recent_data(sc, nowUs);
+}
+
+bool
+iwx_awdl_offline_scan_deferred(const struct iwx_softc *sc, uint64_t nowUs)
+{
+#ifdef AIRPORT_WCL
+    const auto &ic = sc->sc_ic;
+    if (!sc->sc_use_mld_api || !iwx_awdl_standalone_roc(sc) || !itlAWDLStandingFlag() ||
+        ic.ic_wcl_join_requested || sc->sc_scan_active ||
+        (sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN | IWX_FLAG_SCAN_ABORTING |
+                         IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL)))
+        return false;
+    if (ic.ic_wcl_scan_requested && !iwx_awdl_wildcard_scan(&ic))
+        return false;
+    if (iwx_awdl_transfer_active(sc, nowUs))
+        return true;
+    const bool awdlWant = ic.ic_awdl_want_data || ic.ic_awdl_tx_pending ||
+        sc->sc_awdl_low_latency;
+    return awdlWant &&
+        nowUs < __atomic_load_n(&sc->sc_awdl_scan_resume_us, __ATOMIC_RELAXED);
+#else
+    (void)sc;
+    (void)nowUs;
+    return false;
+#endif
 }
 
 static bool
@@ -6617,6 +6631,8 @@ iwx_awdl_mld_standing_stop(struct iwx_softc *sc, bool restoreStation)
     sc->sc_listener_state = IWX_AWDL_LISTENER_DOWN;
     sc->sc_listener_addr_gen = 0;
     sc->sc_awdl_go_low_latency = false;
+    if (sc->sc_pcitag)
+        sc->sc_pcitag->setProperty("AWDLLowLatency", false);
     sc->sc_awdl_peer_rate_chan = 0;
     sc->sc_awdl_peer_rate_width = 0;
     sc->sc_awdl_peer_rate_ready = false;
