@@ -8994,8 +8994,12 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         sc->sc_awdl_peer_added && mbuf_len(m) >= sizeof(struct ieee80211_frame)) {
         const auto *uwh = mtod(m, const struct ieee80211_frame *);
         if ((uwh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA &&
-            IEEE80211_ADDR_EQ(uwh->i_addr2, sc->sc_awdl_peer_addr))
-            sc->sc_awdl_primary_last_us = iwx_uptime_us();
+            IEEE80211_ADDR_EQ(uwh->i_addr2, sc->sc_awdl_peer_addr)) {
+            const uint64_t rxNowUs = iwx_uptime_us();
+            sc->sc_awdl_primary_last_us = rxNowUs;
+            if (iwx_awdl_nd_type(mtod(m, const uint8_t *), mbuf_len(m)) == 0)
+                sc->sc_awdl_primary_real_us = rxNowUs;
+        }
     }
     if (ic == &sc->sc_ic && !sc->sc_use_mld_api && awdlUc && iwx_awdl_listener_is_up(sc))
         if (auto *peer = iwx_legacy_peer_find(sc, mtod(m, const struct ieee80211_frame *)->i_addr2))
@@ -9422,8 +9426,10 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
                                 peer.llw_rate_ready = 1;
                         }
                         sc->sc_listener_last_data_us = iwx_uptime_us();
-                        if (sta == IWX_AWDL_PEER_STA_ID)
+                        if (sta == IWX_AWDL_PEER_STA_ID) {
                             sc->sc_awdl_primary_last_us = sc->sc_listener_last_data_us;
+                            sc->sc_awdl_primary_real_us = sc->sc_listener_last_data_us;
+                        }
                         __atomic_store_n(&sc->sc_ic.ic_awdl_target_last_act_us,
                             sc->sc_listener_last_data_us, __ATOMIC_RELEASE);
                     }
@@ -9504,7 +9510,9 @@ iwx_ampdu_txq_advance(struct iwx_softc *sc, struct iwx_tx_ring *ring, int idx)
             (ring->qid == sc->sc_awdl_peer_qid || ring->qid == sc->sc_awdl_peer_llw_qid ||
              ring->qid == sc->sc_awdl_peer_mgmt_qid) &&
             (sc->sc_awdl_ba_pending || sc->sc_awdl_ba_reply_pending ||
-             sc->sc_awdl_peer_recycle ||
+             sc->sc_awdl_peer_recycle || sc->sc_awdl_peer_sta_config_dirty ||
+             (sc->sc_awdl_peer_added && !sc->sc_awdl_peer_tlc_configured &&
+              !sc->sc_awdl_peer_rate_retry_us) ||
              !IEEE80211_ADDR_EQ(sc->sc_awdl_peer_target, sc->sc_awdl_peer_addr)))
             task_add(sc->sc_nswq, &sc->sc_awdl_peer_task);
     }
@@ -9840,11 +9848,13 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
                         if (!tlcLegacy) {
                             sc->sc_awdl_peer_recycle = false;
                             sc->sc_awdl_peer_legacy_uc_ok = 0;
+                        } else if (sc->sc_awdl_peer_ba_notifs > 0) {
+                            sc->sc_awdl_peer_legacy_uc_ok = 0;
                         } else if (sc->sc_listener_chan > 14 && sc->sc_awdl_peer_tlc_configured &&
                             peerWideCap && fullFrameLen >= 600) {
                             const bool wantVhtFallback = heMode == 0 && sc->sc_awdl_he_active &&
                                 !sc->sc_awdl_peer_vht_fallback;
-                            const uint32_t thresh = wantVhtFallback ? 32U : 128U;
+                            const uint32_t thresh = wantVhtFallback ? 96U : 128U;
                             if (++sc->sc_awdl_peer_legacy_uc_ok >= thresh && sc->sc_awdl_peer_added &&
                                 !sc->sc_awdl_peer_recycle && !sc->sc_awdl_peer_busy) {
                                 const uint64_t okNowUs = iwx_uptime_us();
@@ -9885,6 +9895,8 @@ iwx_rx_tx_cmd(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
                         sc->sc_awdl_peer_llw_rate_ready = true;
                     sc->sc_listener_last_data_us = iwx_uptime_us();
                     sc->sc_awdl_primary_last_us = sc->sc_listener_last_data_us;
+                    if (fullFrameLen >= 130)
+                        sc->sc_awdl_primary_real_us = sc->sc_listener_last_data_us;
                 }
                 if (secondary >= 0) {
                     auto &peer = sc->sc_awdl_secondary[secondary];
@@ -17413,6 +17425,7 @@ iwx_stop(struct _ifnet *ifp)
     sc->sc_awdl_peer_he = false;
     sc->sc_awdl_peer_sta_config_dirty = false;
     memset(sc->sc_awdl_peer_ampdu_addr, 0, sizeof(sc->sc_awdl_peer_ampdu_addr));
+    memset(sc->sc_awdl_peer_caps, 0, sizeof(sc->sc_awdl_peer_caps));
     sc->sc_awdl_tlc_notif_count = 0;
     sc->sc_awdl_tlc_amsdu_size = 0;
     sc->sc_awdl_tlc_amsdu_enabled = 0;
@@ -17478,7 +17491,9 @@ iwx_stop(struct _ifnet *ifp)
     sc->sc_awdl_peer_added = sc->sc_awdl_peer_busy = 0;
     sc->sc_awdl_peer_recycle = false;
     sc->sc_awdl_peer_evicted = false;
+    sc->sc_awdl_peer_target_real = false;
     sc->sc_awdl_primary_last_us = 0;
+    sc->sc_awdl_primary_real_us = 0;
     sc->sc_awdl_peer_consec_fail = 0;
     sc->sc_awdl_peer_recycles = 0;
     sc->sc_awdl_peer_recycle_us = 0;
@@ -18040,14 +18055,31 @@ iwx_nic_error(struct iwx_softc *sc)
         sc->sc_pcitag->setProperty("AWDLHeState", "tripped-fw-assert");
     }
     if (sc->sc_listener_vsta && sc->sc_listener_phy_owned) {
+        const uint64_t assertNow = iwx_uptime_us();
+        constexpr uint64_t kVstaAssertWindowUs = 120ULL * 1000000ULL;
+        sc->sc_pcitag->setProperty("AWDLVstaAsserts", ++sc->sc_listener_vsta_asserts, 32);
         if (iwx_awdl_standalone_roc(sc)) {
-            if (!sc->sc_listener_vsta_offline_failed) {
+            const bool repeat = sc->sc_listener_vsta_offline_assert_us &&
+                assertNow >= sc->sc_listener_vsta_offline_assert_us &&
+                assertNow - sc->sc_listener_vsta_offline_assert_us < kVstaAssertWindowUs;
+            sc->sc_listener_vsta_offline_assert_us = assertNow;
+            if (repeat && !sc->sc_listener_vsta_offline_failed) {
                 sc->sc_listener_vsta_offline_failed = true;
                 sc->sc_pcitag->setProperty("AWDLVstaState", "tripped-fw-assert(offline)");
+            } else if (!sc->sc_listener_vsta_offline_failed) {
+                sc->sc_pcitag->setProperty("AWDLVstaState", "assert-recovered(offline)");
             }
-        } else if (!sc->sc_listener_vsta_offhome_failed) {
-            sc->sc_listener_vsta_offhome_failed = true;
-            sc->sc_pcitag->setProperty("AWDLVstaState", "tripped-fw-assert");
+        } else {
+            const bool repeat = sc->sc_listener_vsta_offhome_assert_us &&
+                assertNow >= sc->sc_listener_vsta_offhome_assert_us &&
+                assertNow - sc->sc_listener_vsta_offhome_assert_us < kVstaAssertWindowUs;
+            sc->sc_listener_vsta_offhome_assert_us = assertNow;
+            if (repeat && !sc->sc_listener_vsta_offhome_failed) {
+                sc->sc_listener_vsta_offhome_failed = true;
+                sc->sc_pcitag->setProperty("AWDLVstaState", "tripped-fw-assert");
+            } else if (!sc->sc_listener_vsta_offhome_failed) {
+                sc->sc_pcitag->setProperty("AWDLVstaState", "assert-recovered");
+            }
         }
     }
     sc->sc_pcitag->setProperty("AirportItlwm-FirmwareErrorCount",

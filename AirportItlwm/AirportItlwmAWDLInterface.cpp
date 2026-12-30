@@ -5066,9 +5066,11 @@ flushData(ieee80211com *ic, bool lowLatency, uint64_t now, uint64_t &retryAt)
             }
             frameRetryAt = (result == EINPROGRESS && ic->ic_awdl_listener_tx_chan &&
                 fTxChan == ic->ic_awdl_listener_tx_chan) ? fTxEndUs : txUs + 1024;
-            backpressure = result == EAGAIN || result == EBUSY || result == ENOBUFS ||
-                (result == EINPROGRESS &&
-                 !(ic->ic_awdl_listener_tx_chan && fTxChan == ic->ic_awdl_listener_tx_chan));
+            // Per-peer EINPROGRESS (waiting for STA 10 ownership/setup/DELBA) is tracked
+            // per destination in waiting[].hardwareRetryAt and must NOT abort the whole
+            // Skywalk TX pass, otherwise one idle peer at index 0 head-of-line blocks
+            // active AirDrop traffic to the primary peer behind it.
+            backpressure = result == EAGAIN || result == EBUSY || result == ENOBUFS;
             if (result == EINPROGRESS) {
                 if (auto *entry = rememberPeer())
                     entry->hardwareRetryAt = frameRetryAt;
@@ -5094,6 +5096,8 @@ flushData(ieee80211com *ic, bool lowLatency, uint64_t now, uint64_t &retryAt)
             continue;
         }
         if (err) {
+            if (err == ECANCELED)
+                continue;
             if (sky && group && err == ETIMEDOUT)
                 fGroupExpired++;
             if (!lowLatency) {

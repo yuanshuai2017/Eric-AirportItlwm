@@ -1184,6 +1184,9 @@ struct iwx_softc {
 	bool sc_listener_vsta_failed;
 	bool sc_listener_vsta_offhome_failed;
 	bool sc_listener_vsta_offline_failed;
+	uint64_t sc_listener_vsta_offhome_assert_us;
+	uint64_t sc_listener_vsta_offline_assert_us;
+	uint32_t sc_listener_vsta_asserts;
 	bool sc_listener_phy_owned;
 	uint8_t sc_awdl_discovery_stage, sc_awdl_discovery_phy;
 	uint8_t sc_awdl_discovery_context;
@@ -1234,6 +1237,14 @@ struct iwx_softc {
 	struct ieee80211_ie_htcap sc_awdl_peer_ht;
 	struct ieee80211_ie_vhtcap sc_awdl_peer_vht;
 	bool sc_awdl_peer_he;
+	struct iwx_awdl_peer_caps_entry {
+		uint8_t addr[IEEE80211_ADDR_LEN];
+		bool valid;
+		bool he;
+		struct ieee80211_ie_htcap ht;
+		struct ieee80211_ie_vhtcap vht;
+		uint64_t seen_us;
+	} sc_awdl_peer_caps[8];
 	bool sc_awdl_he_active;     /* IBSS HE MAC/Link/TLC currently active */
 	bool sc_awdl_he_disabled;   /* latched after any IBSS HE FW error/assert */
 	uint64_t sc_awdl_he_disabled_us; /* when HE was latched off, 0 = never */
@@ -1268,7 +1279,9 @@ struct iwx_softc {
 	uint8_t sc_awdl_peer_busy;
 	bool sc_awdl_peer_recycle;
 	bool sc_awdl_peer_evicted;
+	bool sc_awdl_peer_target_real;		/* pending sc_awdl_peer_target requested by non-ND traffic */
 	uint64_t sc_awdl_primary_last_us;	/* last unicast TX/RX/BA activity for Primary STA 10 */
+	uint64_t sc_awdl_primary_real_us;	/* last non-ND unicast TX/RX/BA activity for Primary STA 10 */
 	uint32_t sc_awdl_peer_consec_fail;
 	uint32_t sc_awdl_peer_recycles;
 	uint64_t sc_awdl_peer_recycle_us;

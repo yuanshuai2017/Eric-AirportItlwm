@@ -35,6 +35,31 @@ inline bool iwx_awdl_listener_tx_window(const struct iwx_softc *sc, uint8_t chan
          (!sc->sc_use_mld_api && chan == sc->sc_ic.ic_awdl_listener_tx_chan));
 }
 
+// Returns ICMPv6 type (135=NS, 136=NA) for AWDL IPv6 Neighbor Discovery frames, 0 otherwise.
+inline uint8_t iwx_awdl_nd_type(const uint8_t *frame, size_t len)
+{
+    if (!frame || len < sizeof(struct ieee80211_frame))
+        return 0;
+    const auto *wh = reinterpret_cast<const struct ieee80211_frame *>(frame);
+    if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_DATA)
+        return 0;
+    const size_t hdrlen = ieee80211_get_hdrlen(wh);
+    // 8 B Apple SNAP (aa aa 03 00 17 f2 08 00) + 8 B AWDL data hdr (ethertype at +14)
+    // + 40 B IPv6 header (next_header at +22) + ICMPv6 type at +56.
+    if (len < hdrlen + 60)
+        return 0;
+    if (frame[hdrlen] != 0xaa || frame[hdrlen + 1] != 0xaa ||
+        frame[hdrlen + 2] != 0x03 || frame[hdrlen + 4] != 0x17 ||
+        frame[hdrlen + 5] != 0xf2 || frame[hdrlen + 6] != 0x08)
+        return 0;
+    if (frame[hdrlen + 14] != 0x86 || frame[hdrlen + 15] != 0xdd)
+        return 0;
+    if ((frame[hdrlen + 16] >> 4) != 6 || frame[hdrlen + 22] != 0x3a)
+        return 0;
+    const uint8_t icmpType = frame[hdrlen + 56];
+    return (icmpType == 135 || icmpType == 136) ? icmpType : 0;
+}
+
 uint64_t iwx_uptime_us();
 uint8_t iwx_awdl_legacy_protection_context(struct iwx_softc *, uint8_t);
 #ifdef AIRPORT_WCL
